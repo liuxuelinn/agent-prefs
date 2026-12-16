@@ -1,0 +1,51 @@
+{
+  "schema_version": 1,
+  "playbooks": {
+    "pf-backend": {
+      "repo": "pf-backend",
+      "kind": "python-backend",
+      "commands": [
+        "python3 /Users/edy/.agents/skills/start-pf-backend/scripts/pf_local_backend.py restart --workspace <ws>",
+        "/Users/edy/Work/venv/pf_backend2/bin/pytest <test_file>",
+        "curl -sS -o /dev/null -w '%{http_code}' http://127.0.0.1:8897/login"
+      ],
+      "podlog_service": "pf-backend",
+      "prerequisites": [
+        "本地原生 MySQL 8.0:3308 + Redis:6379 + Docker Mongo:27018/RabbitMQ:5674",
+        "测试账号 13071211435（40店铺本地全量数据）"
+      ],
+      "notes": "双轨策略：高频开发与修Bug优先走本地 pf-backend (127.0.0.1:8897) 秒级闭环；收尾提测前通过 publish-backend-test 一次性发测试服验证 develop 合并、跨服务联动、Celery 与 Podlog。若 origin/master 有新迁移先跑 app.py --mode=2 或 pf_local_backend.py sync --mode schema。",
+      "updated_at": "2026-12-14T04:52:20Z"
+    },
+    "senguo-pf-manage-frontend": {
+      "repo": "senguo-pf-manage-frontend",
+      "kind": "web-frontend",
+      "commands": [
+        "npm run serve"
+      ],
+      "prerequisites": [
+        "dev_config/settings.json（已.gitignore）：快轨 PROXY_TARGET_ADDRESS=http://127.0.0.1:8897，稳轨切回 https://pftest.senguo.me",
+        ".env.development.local（已.gitignore）：设置 VUE_APP_QIANKUNURL='http://pfzone.senguo.me:3031/cashierdesk/flow.html'（避开默认 localdev.senguo.me 无 hosts 导致记一笔弹窗打不开）",
+        "浏览器访问 http://pfzone.senguo.me:8095/manage/"
+      ],
+      "notes": "与本地 pf-backend 同域 senguo.me，复用 passporttest.senguo.me 登录态；切换代理或 .env.development.local 后需重启 npm run serve。若同时验证微前端写本地库，请为 senguo-pf-micro-front 起独立端口代理到 127.0.0.1:8897。",
+      "updated_at": "2026-12-14T06:14:51Z"
+    },
+    "senguo-pf-easy-mobile": {
+      "repo": "senguo-pf-easy-mobile",
+      "kind": "web-frontend",
+      "commands": [
+        "npx tsc --noEmit",
+        "CI=true npx react-scripts test --watchAll=false <test_file>",
+        "HOST=0.0.0.0 PORT=3099 DANGEROUSLY_DISABLE_HOST_CHECK=true BROWSER=none npm start"
+      ],
+      "prerequisites": [
+        "本地 pf-backend 已运行在 127.0.0.1:8897",
+        "临时 src/setupProxy.js（本地联调时代理 /api 与 /boss 到 http://127.0.0.1:8897 并配置 onError 避免 ECONNRESET 崩 dev server，验收完恢复不提交）",
+        "浏览器访问 http://pfzone.senguo.me:3099/easy/private/salesman（手机视口 390x844）"
+      ],
+      "notes": "提交评审前先跑 npx tsc --noEmit + Jest 单测消除 TS 类型与回归问题；页面验收必须在真实浏览器启动并截图附到 visual_acceptance --evidence。与本地 pf-backend 同域 senguo.me 复用测试服 Cookie。",
+      "updated_at": "2026-12-15T10:43:02Z"
+    }
+  }
+}
