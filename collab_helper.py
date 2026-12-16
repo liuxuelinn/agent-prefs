@@ -2,16 +2,49 @@
 # -*- coding: utf-8 -*-
 """Lightweight collaboration helper: conversation status titles & correction memory (Python 3.7+ stdlib)."""
 import argparse
+from contextlib import contextmanager
 from datetime import datetime, timezone
+import hashlib
 import json
 import os
 from pathlib import Path
 import re
 import sys
+import tempfile
 import urllib.error
 import urllib.request
 
+try:
+    import fcntl
+except ImportError:  # pragma: no cover
+    fcntl = None
+
 DEFAULT_PREFS_DIR = Path.home() / ".config" / "agent-prefs"
+
+CANONICAL_DOMAINS = (
+    "ui",
+    "plan",
+    "review",
+    "test",
+    "release",
+    "workflow",
+    "backend",
+    "skill",
+    "general",
+)
+
+DOMAIN_ALIAS_RULES = (
+    ("backend", ("backend", "api", "sql", "db", "schema", "finance", "ledger", "后端", "接口", "账务", "数据库")),
+    ("review", ("review", "multi-model", "model", "brainstorm", "评审", "盲审", "脑暴", "模型")),
+    ("ui", ("ui", "style", "prototype", "layout", "css", "frontend", "页面", "样式", "交互", "原型")),
+    ("plan", ("plan", "doc", "dingtalk", "report", "方案", "文档", "钉钉", "播报", "需求")),
+    ("test", ("test", "qa", "verify", "acceptance", "playbook", "测试", "验收", "回归")),
+    ("release", ("release", "mr", "pr", "deploy", "git", "publish", "发布", "上线", "合并")),
+    ("skill", ("skill", "evolution", "prompt", "rule", "技能", "规则", "进化")),
+    ("workflow", ("workflow", "harness", "scope", "client", "gate", "流程", "门禁", "协作")),
+)
+
+CORRECTION_STATUSES = ("pending", "adopted", "rewritten", "rejected", "isolated")
 
 STATUS_LABELS = {
     "working": "[⚙️ 进行中]",
@@ -30,6 +63,92 @@ STATUS_PREFIX_RE = re.compile(
 
 def _utc_iso():
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def normalize_domain(raw_domain):
+    text = (raw_domain or "").strip().lower()
+    if not text:
+        return "general"
+    if text in CANONICAL_DOMAINS:
+        return text
+    for canonical, keywords in DOMAIN_ALIAS_RULES:
+        for kw in keywords:
+            if kw in text:
+                return canonical
+    return "general"
+
+
+def make_correction_id(entry):
+    seed = "|".join([
+        str(entry.get("timestamp") or ""),
+        str(entry.get("domain") or ""),
+        str(entry.get("principle") or ""),
+        str(entry.get("user_correction") or ""),
+    ])
+    digest = hashlib.sha1(seed.encode("utf-8", errors="ignore")).hexdigest()[:8]
+    day = re.sub(r"[^0-9]", "", str(entry.get("timestamp") or ""))[:8] or datetime.now(timezone.utc).strftime("%Y%m%d")
+    return "corr-%s-%s" % (day, digest)
+
+
+def normalize_correction_row(row):
+    if not isinstance(row, dict):
+        return None
+    item = dict(row)
+    if not item.get("id"):
+        item["id"] = make_correction_id(item)
+    if not item.get("canonical_domain"):
+        item["canonical_domain"] = normalize_domain(item.get("domain", ""))
+    if item.get("scope") == "once":
+        item["status"] = "isolated"
+    elif not item.get("status"):
+        item["status"] = "pending"
+    return item
+
+
+@contextmanager
+def _corrections_lock(pdir):
+    lock_path = Path(pdir) / ".corrections.lock"
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(str(lock_path), "a+", encoding="utf-8") as lf:
+        if fcntl is not None:
+            fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            if fcntl is not None:
+                fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+
+
+def _load_corrections(jsonl_path):
+    rows = []
+    if jsonl_path.exists():
+        for line in jsonl_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+            if not line.strip():
+                continue
+            try:
+                parsed = json.loads(line)
+            except ValueError:
+                continue
+            norm = normalize_correction_row(parsed)
+            if norm is not None:
+                rows.append(norm)
+    return rows
+
+
+def _atomic_write_jsonl(jsonl_path, rows):
+    jsonl_path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=".corrections-", suffix=".tmp", dir=str(jsonl_path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            for row in rows:
+                fh.write(json.dumps(row, ensure_ascii=False) + "\n")
+        os.replace(tmp_name, str(jsonl_path))
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
 
 
 def _call_conversation_service(method, payload):
@@ -107,47 +226,57 @@ def _ensure_prefs_dir(prefs_dir):
 
 def cmd_log_correction(args):
     pdir, jsonl_path, pref_md = _ensure_prefs_dir(args.prefs_dir)
+    raw_domain = args.domain.strip()
+    canonical = normalize_domain(raw_domain)
+    if args.scope == "once":
+        init_status = "isolated"
+    elif args.promote:
+        init_status = "adopted"
+    else:
+        init_status = "pending"
     entry = {
         "timestamp": _utc_iso(),
-        "domain": args.domain.strip(),
+        "domain": raw_domain,
+        "canonical_domain": canonical,
         "original_recommendation": args.original.strip(),
         "user_correction": args.correction.strip(),
         "principle": args.principle.strip(),
         "scope": args.scope,
+        "status": init_status,
     }
-    with open(str(jsonl_path), "a", encoding="utf-8") as fh:
-        fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
-
-    # Count similar domain entries (exclude scope=once temporary/task-specific workarounds)
-    domain_count = 0
-    for line in jsonl_path.read_text(encoding="utf-8").splitlines():
-        if not line.strip():
-            continue
-        try:
-            row = json.loads(line)
-            if row.get("domain") == entry["domain"] and row.get("scope") != "once":
-                domain_count += 1
-        except ValueError:
-            continue
-
+    entry["id"] = make_correction_id(entry)
     promoted = False
     candidate_for_review = False
-    if entry["scope"] != "once":
-        if args.promote:
-            existing_md = pref_md.read_text(encoding="utf-8")
-            bullet = "- **[%s | %s]** %s（纠偏依据：%s）\n" % (
-                entry["scope"], entry["domain"], entry["principle"], entry["user_correction"]
-            )
-            if entry["principle"] not in existing_md:
-                with open(str(pref_md), "a", encoding="utf-8") as fh:
-                    fh.write(bullet)
-                promoted = True
-        elif domain_count >= 2:
-            candidate_for_review = True
+    with _corrections_lock(pdir):
+        with open(str(jsonl_path), "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
+
+        rows = _load_corrections(jsonl_path)
+        domain_count = sum(
+            1 for row in rows
+            if row.get("canonical_domain") == canonical
+            and row.get("scope") != "once"
+            and row.get("status") == "pending"
+        )
+
+        if entry["scope"] != "once":
+            if args.promote:
+                existing_md = pref_md.read_text(encoding="utf-8")
+                bullet = "- **[%s | %s]** %s（纠偏依据：%s）\n" % (
+                    entry["scope"], canonical, entry["principle"], entry["user_correction"]
+                )
+                if entry["principle"] not in existing_md:
+                    with open(str(pref_md), "a", encoding="utf-8") as fh:
+                        fh.write(bullet)
+                    promoted = True
+            elif domain_count >= 2:
+                candidate_for_review = True
 
     print(json.dumps({
         "ok": True,
         "logged": entry,
+        "canonical_domain": canonical,
+        "pending_domain_count": domain_count,
         "domain_count": domain_count,
         "promoted_to_preferences": promoted,
         "candidate_for_review": candidate_for_review,
@@ -156,17 +285,56 @@ def cmd_log_correction(args):
     return 0
 
 
+def cmd_resolve_correction(args):
+    pdir, jsonl_path, pref_md = _ensure_prefs_dir(args.prefs_dir)
+    target_id = args.id.strip()
+    matched = None
+    promoted = False
+    with _corrections_lock(pdir):
+        rows = _load_corrections(jsonl_path)
+        for row in rows:
+            if row.get("id") == target_id:
+                row["status"] = args.status
+                row["resolved_at"] = _utc_iso()
+                if args.note:
+                    row["resolution_note"] = args.note.strip()
+                matched = row
+                break
+        if not matched:
+            print(json.dumps({"ok": False, "error": "correction id not found: %s" % target_id}, ensure_ascii=False))
+            return 1
+
+        _atomic_write_jsonl(jsonl_path, rows)
+        if args.promote and matched.get("scope") != "once" and args.status in ("adopted", "rewritten"):
+            existing_md = pref_md.read_text(encoding="utf-8")
+            principle_text = (args.note.strip() if args.status == "rewritten" and args.note else matched.get("principle", ""))
+            bullet = "- **[%s | %s]** %s（纠偏依据：%s）\n" % (
+                matched.get("scope", "global"),
+                matched.get("canonical_domain", "general"),
+                principle_text,
+                matched.get("user_correction", ""),
+            )
+            if principle_text and principle_text not in existing_md:
+                with open(str(pref_md), "a", encoding="utf-8") as fh:
+                    fh.write(bullet)
+                promoted = True
+
+    print(json.dumps({
+        "ok": True,
+        "resolved": matched,
+        "promoted_to_preferences": promoted,
+        "preferences_file": str(pref_md),
+    }, indent=2, ensure_ascii=False))
+    return 0
+
+
 def cmd_list_corrections(args):
     _, jsonl_path, pref_md = _ensure_prefs_dir(args.prefs_dir)
-    rows = []
-    if jsonl_path.exists():
-        for line in jsonl_path.read_text(encoding="utf-8").splitlines():
-            if line.strip():
-                try:
-                    rows.append(json.loads(line))
-                except ValueError:
-                    continue
-    rows = rows[-int(args.limit):]
+    rows = _load_corrections(jsonl_path)
+    if args.status and args.status != "all":
+        rows = [r for r in rows if r.get("status") == args.status]
+    limit = max(0, int(args.limit))
+    rows = rows[-limit:] if limit > 0 else []
     print(json.dumps({
         "ok": True,
         "count": len(rows),
@@ -235,15 +403,22 @@ def main(argv=None):
     p_st.add_argument("--conversation-id", default="", help="Override conversation ID (defaults to ANTIGRAVITY_CONVERSATION_ID)")
 
     p_log = sub.add_parser("log-correction", help="Record a user correction for preference learning")
-    p_log.add_argument("--domain", required=True, help="Business/technical domain, e.g. ui-compat, api-design, release")
+    p_log.add_argument("--domain", required=True, help="Domain (canonical: %s)" % ", ".join(CANONICAL_DOMAINS))
     p_log.add_argument("--original", required=True, help="Agent's original recommendation")
     p_log.add_argument("--correction", required=True, help="User's actual decision/correction")
     p_log.add_argument("--principle", required=True, help="Reusable principle distilled from this correction")
     p_log.add_argument("--scope", choices=("global", "project", "once"), default="global")
     p_log.add_argument("--promote", action="store_true", help="Immediately promote to learned_preferences.md")
 
+    p_res = sub.add_parser("resolve-correction", help="Mark a correction as adopted/rewritten/rejected after 4-dim evaluation")
+    p_res.add_argument("--id", required=True, help="Correction ID (from list-corrections or workflow_telemetry.py)")
+    p_res.add_argument("--status", choices=CORRECTION_STATUSES, required=True)
+    p_res.add_argument("--note", default="", help="Evaluation note or rewritten principle")
+    p_res.add_argument("--promote", action="store_true", help="Promote adopted/rewritten principle to learned_preferences.md")
+
     p_ls = sub.add_parser("list-corrections", help="Show learned preferences and recent corrections")
     p_ls.add_argument("--limit", type=int, default=20)
+    p_ls.add_argument("--status", choices=("all",) + CORRECTION_STATUSES, default="all")
 
     p_pb = sub.add_parser("playbook", help="Read or record per-repo test playbooks")
     p_pb.add_argument("pb_action", choices=("list", "get", "set"))
@@ -262,6 +437,8 @@ def main(argv=None):
         return cmd_set_status(args)
     if args.command == "log-correction":
         return cmd_log_correction(args)
+    if args.command == "resolve-correction":
+        return cmd_resolve_correction(args)
     if args.command == "list-corrections":
         return cmd_list_corrections(args)
     if args.command == "playbook":

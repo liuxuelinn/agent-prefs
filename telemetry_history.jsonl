@@ -1,0 +1,1 @@
+{"timestamp": "2026-12-16T02:52:05Z", "window_days": 30, "total_tasks": 38, "avg_user_approvals": 2.63, "blockers_total": 18, "auto_gate_tasks": 0, "auto_gate_rework_tasks": 0, "pending_corrections": 14, "over_limit_senlin": 16, "zombie_senlin_90d": 10, "duplicate_blocks_3plus": 3, "avg_tokens_per_step": 192030}
