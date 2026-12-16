@@ -13,3 +13,4 @@
 - **[global | skill-authoring]** 创建或优化任意技能与契约时，在保证效果前提下严禁技能膨胀与硬编码：不枚举单次故障原因、借口或写死具体场景值，统一抽象为正交原则、肯定式唯一验收标准或可配置参数（纠偏依据：避免技能规则膨胀与硬编码，以通用原则覆盖全部未知场景）
 - **[global | multi-model-review]** 多模型评审/脑暴优化时，严禁以牺牲上下文深度和参考质量为代价换取省 token 或降白烧；应先验证预算与质量的真实相关性，优先通过流式防超时、429 退避、JSON/DSML 抢救与精准淘汰低质模型来提高成功率（纠偏依据：不能为了降低白烧而盲目收紧上下文预算，必须优先保证多模型调用有足够上下文和参考质量，通过工程手段提升成功率）
 - **[global | ui]** 移动端/Web 端多选一律使用圆角方形复选框（border-radius: 4px），严禁用圆形（圆形仅用于单选）（纠偏依据：圆形看着像单选框，多选应使用圆角方形复选框）
+- **[global | review]** 交付 product-update.md 等含本地截图的 Markdown 文档时，双轨输出：工作区原版保留相对路径兼容 check_report.py 与 dingtalk-doc-sync，同时自动将标注图拷入当前会话 Artifact 目录（ASCII 文件名）并生成 Artifact 图文预览版（绝对路径引用），确保在 Antigravity 内点击即可直接看全图（纠偏依据：每次生成含本地截图的 product-update.md（或同类图文交付文档）后，保留工作区原版相对路径以兼容 check_report.py 与 dingtalk-doc-sync，同时自动将标注图拷入当前会话 Artifact 目录（ASCII 文件名）并生成一份带绝对路径内嵌图片的 Artifact 预览版供 Antigravity 内直接查看全图）
