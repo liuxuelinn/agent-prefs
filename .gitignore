@@ -2,3 +2,7 @@ __pycache__/
 *.pyc
 .DS_Store
 .corrections.lock
+.harvest.lock
+.harvest-*.tmp
+.harvest_staged.json
+harvest_state.json

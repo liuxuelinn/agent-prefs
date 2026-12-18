@@ -244,14 +244,31 @@ def cmd_log_correction(args):
         "scope": args.scope,
         "status": init_status,
     }
+    source = (getattr(args, "source", "") or "").strip()
+    evidence = (getattr(args, "evidence", "") or "").strip()
+    if source and source != "manual":
+        entry["source"] = source
+    if evidence:
+        entry["evidence"] = evidence
     entry["id"] = make_correction_id(entry)
     promoted = False
     candidate_for_review = False
+    deduplicated = False
     with _corrections_lock(pdir):
-        with open(str(jsonl_path), "a", encoding="utf-8") as fh:
-            fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
+        existing_rows = _load_corrections(jsonl_path)
+        if evidence:
+            dup = next((r for r in existing_rows if r.get("evidence") == evidence), None)
+            if dup is not None:
+                deduplicated = True
+                entry = dup
+                canonical = entry.get("canonical_domain") or canonical
+        if not deduplicated:
+            with open(str(jsonl_path), "a", encoding="utf-8") as fh:
+                fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
+            rows = existing_rows + [entry]
+        else:
+            rows = existing_rows
 
-        rows = _load_corrections(jsonl_path)
         domain_count = sum(
             1 for row in rows
             if row.get("canonical_domain") == canonical
@@ -259,7 +276,7 @@ def cmd_log_correction(args):
             and row.get("status") == "pending"
         )
 
-        if entry["scope"] != "once":
+        if not deduplicated and entry["scope"] != "once":
             if args.promote:
                 existing_md = pref_md.read_text(encoding="utf-8")
                 bullet = "- **[%s | %s]** %s（纠偏依据：%s）\n" % (
@@ -274,6 +291,7 @@ def cmd_log_correction(args):
 
     print(json.dumps({
         "ok": True,
+        "deduplicated": deduplicated,
         "logged": entry,
         "canonical_domain": canonical,
         "pending_domain_count": domain_count,
@@ -408,6 +426,8 @@ def main(argv=None):
     p_log.add_argument("--correction", required=True, help="User's actual decision/correction")
     p_log.add_argument("--principle", required=True, help="Reusable principle distilled from this correction")
     p_log.add_argument("--scope", choices=("global", "project", "once"), default="global")
+    p_log.add_argument("--source", default="manual", help="Origin of correction (e.g. manual, auto_harvest)")
+    p_log.add_argument("--evidence", default="", help="Optional source anchor (e.g. conv_id:step) for deduplication")
     p_log.add_argument("--promote", action="store_true", help="Immediately promote to learned_preferences.md")
 
     p_res = sub.add_parser("resolve-correction", help="Mark a correction as adopted/rewritten/rejected after 4-dim evaluation")
