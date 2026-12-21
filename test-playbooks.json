@@ -37,15 +37,15 @@
       "commands": [
         "npx tsc --noEmit",
         "CI=true npx react-scripts test --watchAll=false <test_file>",
-        "Node v16.20.2 + CI=true + GENERATE_SOURCEMAP=false + --config-overrides /tmp/cra_lowmem_override_<port>.js (去ForkTsChecker + memory cache + devtool:false) + O_RDWR FIFO"
+        "python3 ~/.config/dev-guard/dev_guard.py start-frontend --dir <repo_dir> --port <port> --health-path /easy/"
       ],
       "prerequisites": [
         "本地 pf-backend 已运行",
         "临时 src/setupProxy.js 代理 /public 到本地后端（验收完不提交）",
         "浏览器访问 http://pfzone.senguo.me:<port>/easy/..."
       ],
-      "notes": "本地低内存零侵入启动可将总内存从 ~6.1GB 压至 ~2.2-2.5GB，零页面/交互影响；提交评审前必跑 npx tsc --noEmit + ESLint + 单测。",
-      "updated_at": "2026-12-21T07:57:06Z"
+      "notes": "统一由 dev_guard.py start-frontend 负责槽位守卫、CRA5 零侵入低内存启动与 HTTP 200 稳态探活；提交评审前必跑 npx tsc --noEmit + ESLint + 单测。",
+      "updated_at": "2026-12-21T08:08:02Z"
     }
   }
 }
