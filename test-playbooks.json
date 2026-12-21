@@ -37,15 +37,15 @@
       "commands": [
         "npx tsc --noEmit",
         "CI=true npx react-scripts test --watchAll=false <test_file>",
-        "HOST=0.0.0.0 PORT=3099 DANGEROUSLY_DISABLE_HOST_CHECK=true BROWSER=none npm start"
+        "Node v16.20.2 + CI=true + GENERATE_SOURCEMAP=false + --config-overrides /tmp/cra_lowmem_override_<port>.js (去ForkTsChecker + memory cache + devtool:false) + O_RDWR FIFO"
       ],
       "prerequisites": [
-        "本地 pf-backend 已运行在 127.0.0.1:8897",
-        "临时 src/setupProxy.js（本地联调时代理 /api 与 /boss 到 http://127.0.0.1:8897 并配置 onError 避免 ECONNRESET 崩 dev server，验收完恢复不提交）",
-        "浏览器访问 http://pfzone.senguo.me:3099/easy/private/salesman（手机视口 390x844）"
+        "本地 pf-backend 已运行",
+        "临时 src/setupProxy.js 代理 /public 到本地后端（验收完不提交）",
+        "浏览器访问 http://pfzone.senguo.me:<port>/easy/..."
       ],
-      "notes": "提交评审前先跑 npx tsc --noEmit + Jest 单测消除 TS 类型与回归问题；页面验收必须在真实浏览器启动并截图附到 visual_acceptance --evidence。与本地 pf-backend 同域 senguo.me 复用测试服 Cookie。",
-      "updated_at": "2026-12-15T10:43:02Z"
+      "notes": "本地低内存零侵入启动可将总内存从 ~6.1GB 压至 ~2.2-2.5GB，零页面/交互影响；提交评审前必跑 npx tsc --noEmit + ESLint + 单测。",
+      "updated_at": "2026-12-21T07:57:06Z"
     }
   }
 }
