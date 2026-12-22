@@ -1,0 +1,74 @@
+{
+  "version": 1,
+  "product": "pf",
+  "environment": "production",
+  "host_allowlist": [
+    "pf.senguo.cc",
+    "center.senguo.cc",
+    "passport.senguo.cc"
+  ],
+  "defaults": {
+    "new_goods": 14473,
+    "legacy_goods": 1602
+  },
+  "allowed_actions": [
+    "read",
+    "create_test_data",
+    "create_order",
+    "edit_order",
+    "adjust_role_permissions",
+    "full_ui_api_acceptance"
+  ],
+  "strict_guard": "仅允许对本白名单 shop_id 执行正式服读写验收与造数/改权；严禁对任意非白名单正式服客户店铺执行写操作。",
+  "shops": [
+    {
+      "shop_id": 107,
+      "shop_name": "毛晓东森果测试",
+      "shop_code": "u82pl7246",
+      "goods_mode": "legacy_goods",
+      "goods_catalogue": 0
+    },
+    {
+      "shop_id": 1602,
+      "shop_name": "森果云演示店铺",
+      "shop_code": "n6cmlo4j4",
+      "goods_mode": "legacy_goods",
+      "goods_catalogue": 0
+    },
+    {
+      "shop_id": 3132,
+      "shop_name": "（新货品）批发售后测试",
+      "shop_code": "1p0v3p06s",
+      "goods_mode": "new_goods",
+      "goods_catalogue": 1
+    },
+    {
+      "shop_id": 9257,
+      "shop_name": "段昳晖批发1店",
+      "shop_code": "0u7dd8xwd",
+      "goods_mode": "legacy_goods",
+      "goods_catalogue": 0
+    },
+    {
+      "shop_id": 14473,
+      "shop_name": "森果云批发新版演示店铺",
+      "shop_code": "2k1908266",
+      "goods_mode": "new_goods",
+      "goods_catalogue": 1
+    },
+    {
+      "shop_id": 37866,
+      "shop_name": "售后平板端测试店铺",
+      "shop_code": "rh8tfhoua",
+      "goods_mode": "new_goods",
+      "goods_catalogue": 1
+    },
+    {
+      "shop_id": 44756,
+      "shop_name": "森果商行平板端",
+      "shop_code": "988tg9nlx",
+      "goods_mode": "new_goods",
+      "goods_catalogue": 1
+    }
+  ]
+}

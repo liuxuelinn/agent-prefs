@@ -181,8 +181,14 @@ def _call_conversation_service(method, payload):
         raise RuntimeError("HTTP %s: %s" % (exc.code, body[:300]))
 
 
-def strip_status_prefix(title):
-    return STATUS_PREFIX_RE.sub("", (title or "").strip()).strip()
+MERGED_SUFFIX_RE = re.compile(r"\s*[（(]已合并[）)]\s*$")
+
+
+def strip_status_prefix(title, strip_merged_suffix=False):
+    cleaned = STATUS_PREFIX_RE.sub("", (title or "").strip()).strip()
+    if strip_merged_suffix:
+        cleaned = MERGED_SUFFIX_RE.sub("", cleaned).strip()
+    return cleaned
 
 
 def cmd_set_status(args):
@@ -192,6 +198,7 @@ def cmd_set_status(args):
         return 1
 
     prefix = STATUS_LABELS[args.status]
+    strip_merged = args.status != "release"
     base_title = (args.title or "").strip()
     if not base_title:
         info = _call_conversation_service("GetConversation", {"conversationId": conv_id})
@@ -199,9 +206,9 @@ def cmd_set_status(args):
         ann = (conv or {}).get("annotations") or {}
         st = (conv or {}).get("state") or {}
         existing = ann.get("title") or st.get("summary") or "未命名任务"
-        base_title = strip_status_prefix(existing) or "未命名任务"
+        base_title = strip_status_prefix(existing, strip_merged_suffix=strip_merged) or "未命名任务"
     else:
-        base_title = strip_status_prefix(base_title)
+        base_title = strip_status_prefix(base_title, strip_merged_suffix=strip_merged)
 
     new_title = "%s %s" % (prefix, base_title)
     _call_conversation_service(
