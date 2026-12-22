@@ -399,20 +399,26 @@ def cmd_playbook(args):
         return 0
 
     if args.pb_action == "set":
-        entry = books.get(repo_key) or {"repo": repo_key}
-        if args.kind:
-            entry["kind"] = args.kind
-        if args.commands:
-            entry["commands"] = [x.strip() for x in args.commands.split(";;") if x.strip()]
-        if args.podlog_service:
-            entry["podlog_service"] = args.podlog_service.strip()
-        if args.prerequisites:
-            entry["prerequisites"] = [x.strip() for x in args.prerequisites.split(";;") if x.strip()]
-        if args.notes:
-            entry["notes"] = args.notes.strip()
-        entry["updated_at"] = _utc_iso()
-        books[repo_key] = entry
-        pb_path.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        pdir = pb_path.parent
+        with _corrections_lock(pdir):
+            data = json.loads(pb_path.read_text(encoding="utf-8"))
+            books = data.setdefault("playbooks", {})
+            entry = books.get(repo_key) or {"repo": repo_key}
+            if args.kind:
+                entry["kind"] = args.kind
+            if args.commands:
+                entry["commands"] = [x.strip() for x in args.commands.split(";;") if x.strip()]
+            if args.podlog_service:
+                entry["podlog_service"] = args.podlog_service.strip()
+            if args.prerequisites:
+                entry["prerequisites"] = [x.strip() for x in args.prerequisites.split(";;") if x.strip()]
+            if args.notes:
+                entry["notes"] = args.notes.strip()
+            entry["updated_at"] = _utc_iso()
+            books[repo_key] = entry
+            tmp = pb_path.with_suffix(".json.tmp")
+            tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+            os.replace(str(tmp), str(pb_path))
         print(json.dumps({"ok": True, "file": str(pb_path), "repo": repo_key, "playbook": entry}, indent=2, ensure_ascii=False))
         return 0
     return 2
