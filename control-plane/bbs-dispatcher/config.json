@@ -49,6 +49,7 @@
     "count_dispatched_conversations": true,
     "count_all_project_bbs_conversations": true,
     "verify_master_merge": true,
+    "require_local_task_dir": true,
     "master_ref": "origin/master",
     "completed_title_prefixes": ["[✅ 已完成]", "[✅已完成]"]
   },

@@ -12,6 +12,8 @@ import {
   renderTemplate,
   fetchBbsViaSgCli,
   readHarnessTasks,
+  readLocalTaskDirIds,
+  extractBbsIdFromDirName,
   maybeSendAuthAlert,
 } from "./dispatcher.mjs";
 
@@ -373,4 +375,52 @@ test("readHarnessTasks deduplicates across multiple workspaces and maybeSendAuth
   assert.equal(second.alert_sent, false);
   assert.equal(second.alert_reason, "cooldown");
   assert.equal(sendCount, 1);
+});
+
+test("computeSlotPlan excludes idle conversations without local task directories (e.g. relate-only BBS-56359) while keeping running ones", async () => {
+  const root = mkdtempSync(join(tmpdir(), "bbs-disp-localdir-"));
+  const ws = join(root, "pf_ws2");
+  mkdirSync(join(ws, "docs", "BBS-58805-开票页面"), { recursive: true });
+  mkdirSync(join(ws, ".worktrees", "BBS-54339"), { recursive: true });
+  mkdirSync(join(ws, ".harness", "tasks", "58138"), { recursive: true });
+  mkdirSync(join(ws, "docs", "20261223-日报草稿"), { recursive: true });
+
+  assert.equal(extractBbsIdFromDirName("BBS-58805-开票页面"), "58805");
+  assert.equal(extractBbsIdFromDirName("58138-到货质检"), "58138");
+  assert.equal(extractBbsIdFromDirName("20261223-日报草稿"), null);
+
+  const localIds = await readLocalTaskDirIds([ws]);
+  assert.deepEqual([...localIds].sort(), ["54339", "58138", "58805"]);
+
+  const cfg = {
+    ...BASE_CONFIG,
+    wip_detection: {
+      ...BASE_CONFIG.wip_detection,
+      count_all_project_bbs_conversations: true,
+      require_local_task_dir: true,
+    },
+  };
+  const conversations = [
+    // Idle conversation with NO local directory (only linked to existing task) => MUST NOT occupy slot
+    { id: "c-relate", annotations: { title: "[🚀 待发版] BBS-56359 批次管理增加子批次号筛选" }, state: { runState: "RUN_STATE_IDLE" } },
+    // Idle conversation WITH local docs/ directory => MUST occupy slot
+    { id: "c-docs", annotations: { title: "[🧪 待验收] BBS-58805 开票页面显示供货商" }, state: { runState: "RUN_STATE_IDLE" } },
+    // Freshly dispatched RUNNING conversation not yet initialized on disk => MUST STILL occupy slot & running_count
+    { id: "c-fresh", annotations: { title: "[⚙️ 进行中] BBS-60999 刚派发初始化中" }, state: { runState: "RUN_STATE_RUNNING" } },
+  ];
+  const plan = computeSlotPlan({
+    candidates: [{ id: "56359", title: "已派发过不应重派", level: 2, assigned_at: "2026-12-21 10:00:00" }],
+    harnessTasks: [],
+    conversations,
+    state: { dispatched: { "56359": { id: "56359", conversation_id: "c-relate", status: "dispatched" } }, ignored: {} },
+    config: cfg,
+    localTaskIds: localIds,
+  });
+
+  assert.deepEqual(plan.active_slots.map((s) => s.id).sort(), ["58805", "60999"]);
+  assert.equal(plan.active_count, 2);
+  assert.equal(plan.running_count, 1);
+  assert.deepEqual(plan.ignored_no_local_dir.map((x) => x.id), ["56359"]);
+  // Still skipped in state.dispatched so it won't re-dispatch
+  assert.deepEqual(plan.skipped.map((s) => `${s.id}:${s.reason}`), ["56359:already_dispatched"]);
 });

@@ -162,6 +162,7 @@ export function computeSlotPlan({
   state,
   config,
   masterMergeStatus = null,
+  localTaskIds = null,
   limitOverride = null,
 }) {
   const maxParallel = Number(config?.max_parallel ?? 10);
@@ -177,15 +178,19 @@ export function computeSlotPlan({
   const completedPrefixes = wipCfg.completed_title_prefixes || ["[✅ 已完成]", "[✅已完成]"];
   const verifyMasterMerge = Boolean(wipCfg.verify_master_merge) && masterMergeStatus && typeof masterMergeStatus === "object";
   const countAllProjectBbs = Boolean(wipCfg.count_all_project_bbs_conversations);
+  const requireLocalTaskDir = wipCfg.require_local_task_dir !== false && localTaskIds !== null;
 
   const activeSlots = new Map();
   const allHarnessIds = new Set();
+  const knownLocalIds = new Set(localTaskIds ? [...localTaskIds].map(normalizeBbsId).filter(Boolean) : []);
   const mergedTasks = [];
+  const ignoredNoLocalDir = [];
 
   for (const ht of harnessTasks || []) {
     const id = normalizeBbsId(ht.task_id);
     if (!id) continue;
     allHarnessIds.add(id);
+    knownLocalIds.add(id);
     const statusStr = String(ht.status || "");
     const taskStatusStr = String(ht.task_status || "");
     const isAbandoned = abandonedStatuses.has(statusStr) || abandonedStatuses.has(taskStatusStr);
@@ -228,6 +233,17 @@ export function computeSlotPlan({
       if (!mergedTasks.some((m) => m.id === bbsId)) {
         mergedTasks.push({ id: bbsId, source: "master_merge", repos: mergeInfo.repos });
       }
+      continue;
+    }
+
+    if (!completed && requireLocalTaskDir && bbsId && !knownLocalIds.has(bbsId) && runState !== "RUN_STATE_RUNNING") {
+      ignoredNoLocalDir.push({
+        id: bbsId,
+        reason: "no_local_task_dir",
+        conversation_id: conv.id,
+        run_state: runState,
+        title: conv?.annotations?.title || conv?.state?.summary || "",
+      });
       continue;
     }
 
@@ -324,6 +340,7 @@ export function computeSlotPlan({
     available_slots: availableSlots,
     active_slots: [...activeSlots.values()],
     merged_to_master: mergedTasks,
+    ignored_no_local_dir: ignoredNoLocalDir,
     to_dispatch: toDispatch,
     deferred,
     skipped,
@@ -457,6 +474,42 @@ export function getDispatchWorkspaceDirs(config) {
     } catch {}
   }
   return resolved;
+}
+
+export function extractBbsIdFromDirName(name) {
+  const s = String(name ?? "").trim();
+  const m = s.match(/^(?:BBS[-_\s]?)?(\d{4,6})(?=$|[-_\s]|[^\d])/i);
+  return m ? m[1] : null;
+}
+
+export async function readLocalTaskDirIds(workspaceDirs) {
+  const dirs = Array.isArray(workspaceDirs) ? workspaceDirs : workspaceDirs ? [workspaceDirs] : [];
+  const ids = new Set();
+  const relParents = [
+    join(".harness", "tasks"),
+    "docs",
+    ".worktrees",
+  ];
+  for (const rawDir of dirs) {
+    if (!rawDir) continue;
+    const wsRoot = resolve(rawDir);
+    for (const rel of relParents) {
+      const targetDir = join(wsRoot, rel);
+      if (!(await exists(targetDir))) continue;
+      let entries = [];
+      try {
+        entries = await readdir(targetDir, { withFileTypes: true });
+      } catch {
+        continue;
+      }
+      for (const ent of entries) {
+        if (!ent.isDirectory()) continue;
+        const bid = extractBbsIdFromDirName(ent.name);
+        if (bid) ids.add(bid);
+      }
+    }
+  }
+  return ids;
 }
 
 export async function readHarnessTasks(workspaceDirs) {
@@ -1277,7 +1330,10 @@ async function cmdRun(args) {
 
   const candidates = filterAndSortTasks(bbsRes.items, bbsRes.user_id, config);
   const wsDirs = getDispatchWorkspaceDirs(config);
-  const harnessTasks = await readHarnessTasks(wsDirs);
+  const [harnessTasks, localTaskIds] = await Promise.all([
+    readHarnessTasks(wsDirs),
+    readLocalTaskDirIds(wsDirs),
+  ]);
   const [convRes, mergeCheck] = await Promise.all([
     listDispatchedConversations(config),
     verifyTasksMasterMerge(config?.dispatch?.workspace_dir, harnessTasks, config),
@@ -1292,6 +1348,7 @@ async function cmdRun(args) {
       state,
       config,
       masterMergeStatus: mergeCheck.statusMap,
+      localTaskIds,
       limitOverride: args.limit,
     });
     return {
@@ -1327,6 +1384,7 @@ async function cmdRun(args) {
       state,
       config,
       masterMergeStatus: mergeCheck.statusMap,
+      localTaskIds,
       limitOverride: args.limit,
     });
     const nowIso = new Date().toISOString();
@@ -1416,7 +1474,11 @@ async function cmdRun(args) {
 async function cmdStatus(args) {
   const config = await loadConfig(args.configPath);
   const state = await loadState(args.statePath);
-  const harnessTasks = await readHarnessTasks(getDispatchWorkspaceDirs(config));
+  const wsDirs = getDispatchWorkspaceDirs(config);
+  const [harnessTasks, localTaskIds] = await Promise.all([
+    readHarnessTasks(wsDirs),
+    readLocalTaskDirIds(wsDirs),
+  ]);
   const [convRes, mergeCheck] = await Promise.all([
     listDispatchedConversations(config),
     verifyTasksMasterMerge(config?.dispatch?.workspace_dir, harnessTasks, config),
@@ -1428,6 +1490,7 @@ async function cmdStatus(args) {
     state,
     config,
     masterMergeStatus: mergeCheck.statusMap,
+    localTaskIds,
   });
   return {
     ok: true,
@@ -1442,6 +1505,7 @@ async function cmdStatus(args) {
     available_slots: plan.available_slots,
     active_slots: plan.active_slots,
     merged_to_master: plan.merged_to_master,
+    ignored_no_local_dir: plan.ignored_no_local_dir,
     git_fetch_warnings: mergeCheck.warnings,
     dispatched_total: Object.keys(state.dispatched || {}).length,
     ignored_total: Object.keys(state.ignored || {}).length,
