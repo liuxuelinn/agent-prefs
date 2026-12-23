@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 
-import { realpathSync } from "node:fs";
+import { existsSync, readdirSync, realpathSync } from "node:fs";
 import { access, chmod, mkdir, open, readFile, readdir, readlink, rename, stat, unlink, writeFile } from "node:fs/promises";
 import { createServer } from "node:net";
 import { spawn, execFile } from "node:child_process";
@@ -282,7 +282,8 @@ export function computeSlotPlan({
         dispEntry.status === "pending" &&
         !dispEntry.conversation_id &&
         !activeSlots.has(task.id) &&
-        (!Number.isFinite(dispMs) || nowMs - dispMs > PENDING_RESERVATION_TTL_MS);
+        Number.isFinite(dispMs) &&
+        nowMs - dispMs > PENDING_RESERVATION_TTL_MS;
       if (!isExpiredPending) {
         skipped.push({
           id: task.id,
@@ -388,16 +389,17 @@ async function isStaleLockFile(lockPath, maxAgeMs = 120000) {
       readFile(lockPath, "utf-8").catch(() => ""),
       stat(lockPath),
     ]);
+    const ageMs = Date.now() - st.mtimeMs;
     const pid = Number(String(rawPid || "").trim());
     if (Number.isInteger(pid) && pid > 0) {
       try {
         process.kill(pid, 0);
-        return false;
+        return ageMs > Math.max(maxAgeMs * 8, 15 * 60 * 1000);
       } catch (err) {
         if (err?.code === "ESRCH") return true;
       }
     }
-    if (maxAgeMs > 0 && Date.now() - st.mtimeMs > maxAgeMs) return true;
+    if (maxAgeMs > 0 && ageMs > maxAgeMs) return true;
   } catch (err) {
     if (err?.code === "ENOENT") return false;
   }
@@ -439,7 +441,22 @@ export function getDispatchWorkspaceDirs(config) {
     const clean = String(extra || "").trim();
     if (clean) dirs.push(clean);
   }
-  return [...new Set(dirs.filter(Boolean).map((d) => resolve(d)))];
+  const resolved = [...new Set(dirs.filter(Boolean).map((d) => resolve(d)))];
+  for (const baseDir of [...resolved]) {
+    const name = baseDir.split("/").filter(Boolean).pop() || "";
+    if (!/^pf_ws\d+$/.test(name)) continue;
+    const parent = dirname(baseDir);
+    try {
+      for (const sib of readdirSync(parent).sort()) {
+        if (!/^pf_ws\d+$/.test(sib)) continue;
+        const sibPath = resolve(parent, sib);
+        if (!resolved.includes(sibPath) && existsSync(join(sibPath, ".harness", "workspace.yaml"))) {
+          resolved.push(sibPath);
+        }
+      }
+    } catch {}
+  }
+  return resolved;
 }
 
 export async function readHarnessTasks(workspaceDirs) {
@@ -638,14 +655,21 @@ export async function verifyTasksMasterMerge(workspaceDir, harnessTasks, config)
   if (!config?.wip_detection?.verify_master_merge || !workspaceDir) {
     return { statusMap: {}, warnings: [] };
   }
-  const repoMap = await readWorkspaceRepos(workspaceDir);
-  if (repoMap.size === 0) return { statusMap: {}, warnings: ["No repositories found in workspace.yaml"] };
+  const primaryWsDir = resolve(workspaceDir);
+  const wsRepoMaps = new Map();
+  const getWsRepoMap = async (wsDir) => {
+    const key = resolve(wsDir);
+    if (!wsRepoMaps.has(key)) {
+      wsRepoMaps.set(key, await readWorkspaceRepos(key));
+    }
+    return wsRepoMaps.get(key);
+  };
+  const primaryRepoMap = await getWsRepoMap(primaryWsDir);
+  if (primaryRepoMap.size === 0) return { statusMap: {}, warnings: ["No repositories found in workspace.yaml"] };
 
   const masterRef = config?.wip_detection?.master_ref || "origin/master";
-  const tasksDir = join(resolve(workspaceDir), ".harness", "tasks");
-  const knownRepoNames = [...repoMap.keys()];
   const parsedTasks = [];
-  const reposToFetch = new Set();
+  const repoPathsToFetch = new Map();
 
   for (const ht of harnessTasks || []) {
     const id = normalizeBbsId(ht.task_id);
@@ -655,11 +679,12 @@ export async function verifyTasksMasterMerge(workspaceDir, harnessTasks, config)
     if (statusStr === "cancelled" || statusStr === "archived" || taskStatusStr === "cancelled" || taskStatusStr === "archived") {
       continue;
     }
-    const taskWsDir = ht.workspace_dir ? resolve(ht.workspace_dir) : resolve(workspaceDir);
+    const taskWsDir = ht.workspace_dir ? resolve(ht.workspace_dir) : primaryWsDir;
+    const taskRepoMap = (await getWsRepoMap(taskWsDir)).size > 0 ? await getWsRepoMap(taskWsDir) : primaryRepoMap;
     const eventsPath = join(taskWsDir, ".harness", "tasks", ht.dir_name || ht.task_id, "events.jsonl");
     if (!(await exists(eventsPath))) continue;
     const eventsText = await readFile(eventsPath, "utf-8");
-    const parsed = extractTaskRepoTargets(eventsText, knownRepoNames);
+    const parsed = extractTaskRepoTargets(eventsText, [...taskRepoMap.keys()]);
     const hasMasterMr = parsed.repos.some((r) => r.mrIds.length > 0);
     const isHarnessCompleted = statusStr === "completed" || taskStatusStr === "completed";
 
@@ -669,9 +694,9 @@ export async function verifyTasksMasterMerge(workspaceDir, harnessTasks, config)
       continue;
     }
 
-    // If only plain branch name exists without repo names, discover which local repos have that branch
+    // If only plain branch name exists without repo names, discover which local repos in taskWsDir have that branch
     if (parsed.repos.length === 0 && parsed.fallbackBranches.length > 0) {
-      for (const [repoName, repoPath] of repoMap.entries()) {
+      for (const [repoName, repoPath] of taskRepoMap.entries()) {
         for (const b of parsed.fallbackBranches) {
           const r1 = await runGit(repoPath, ["rev-parse", "--verify", "--quiet", `origin/${b}`]);
           const r2 = r1.ok ? r1 : await runGit(repoPath, ["rev-parse", "--verify", "--quiet", b]);
@@ -684,15 +709,17 @@ export async function verifyTasksMasterMerge(workspaceDir, harnessTasks, config)
     }
 
     if (parsed.repos.length > 0) {
-      parsedTasks.push({ id, repos: parsed.repos });
-      for (const r of parsed.repos) reposToFetch.add(r.repo);
+      parsedTasks.push({ id, repos: parsed.repos, repoMap: taskRepoMap });
+      for (const r of parsed.repos) {
+        const rp = taskRepoMap.get(r.repo) || primaryRepoMap.get(r.repo);
+        if (rp) repoPathsToFetch.set(rp, r.repo);
+      }
     }
   }
 
   const warnings = [];
   await Promise.all(
-    [...reposToFetch].map(async (repoName) => {
-      const repoPath = repoMap.get(repoName);
+    [...repoPathsToFetch.entries()].map(async ([repoPath, repoName]) => {
       if (!repoPath || !(await exists(repoPath))) return;
       const res = await runGit(repoPath, ["fetch", "origin", "master", "--quiet"], 15000);
       if (!res.ok) {
@@ -705,7 +732,7 @@ export async function verifyTasksMasterMerge(workspaceDir, harnessTasks, config)
   for (const t of parsedTasks) {
     const repoResults = [];
     for (const r of t.repos) {
-      const repoPath = repoMap.get(r.repo);
+      const repoPath = t.repoMap.get(r.repo) || primaryRepoMap.get(r.repo);
       if (!repoPath || !(await exists(repoPath))) {
         repoResults.push({ repo: r.repo, merged: false, evidence: "repo_path_missing" });
         continue;

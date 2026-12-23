@@ -33,6 +33,9 @@ SECRET_GUARD_RE = re.compile(
     r"|Bearer\s+[A-Za-z0-9._-]{20,}"
     r"|x-antigravity-csrf-token\s*[:=]\s*[A-Za-z0-9._-]{12,}"
     r"|\"api_key\"\s*:\s*\"[^\"]+\""
+    r"|(?:mysql|postgres(?:ql)?|mongodb(?:\+srv)?|rediss?|amqps?)://[^/\s:@]+:[^/\s@]+@"
+    r"|access_token=[0-9a-fA-F]{32,}"
+    r"|COOKIE_SECRET\s*[:=]\s*['\"]?[^\s'\"]{8,}"
     r")"
 )
 

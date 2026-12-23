@@ -594,12 +594,15 @@ def cmd_ensure_slot(args: argparse.Namespace) -> int:
 
     # Step 2: enforce max heavy frontend slots (reserve 1 slot for the new service unless it's already running)
     heavy = [s for s in remaining if s["kind"] == "heavy_frontend"]
+    protected_tasks, protected_dirs = _active_human_acceptance_targets()
     already_running_keep = False
     candidates: list[dict[str, Any]] = []
     for s in heavy:
         s_real = os.path.realpath(s["cwd"]) if s["cwd"] and os.path.exists(s["cwd"]) else s["cwd"]
         if keep_dir and s_real and (s_real == keep_dir or s_real.startswith(keep_dir + os.sep)):
             already_running_keep = True
+        elif _is_human_acceptance_protected(s_real, protected_tasks, protected_dirs):
+            continue
         else:
             candidates.append(s)
 
@@ -668,6 +671,8 @@ def cmd_kill_dir(args: argparse.Namespace) -> int:
         all_pids.update(collect_subtree(r, procs, self_anc))
 
     killed = kill_pids(sorted(all_pids), dry_run=args.dry_run)
+    if not args.dry_run:
+        _release_frontend_human_lease(target)
     if killed and not args.dry_run:
         log_event(f"kill-dir dir={target} killed={killed}")
 
@@ -953,17 +958,103 @@ def _resolve_node_bin(preferred_version: str = "v16.20.2") -> str | None:
     return None
 
 
-def _active_human_acceptance_task() -> str:
-    meta_file = Path.home() / ".local" / "state" / "pf-backend-local" / "runtime_owner.json"
-    if not meta_file.is_file():
-        return ""
+FRONTEND_LEASES_FILE = GUARD_DIR / "human_acceptance_leases.json"
+
+
+def _record_frontend_human_lease(target_dir: str, lease_minutes: int = 120) -> None:
+    real_dir = os.path.realpath(target_dir)
+    now_ep = time.time()
+    until_ep = now_ep + max(1, int(lease_minutes)) * 60
+    m = re.search(r"[/\\]\.worktrees[/\\]([^/\\]+)(?:[/\\]|$)", real_dir)
+    task_id = m.group(1) if m else ""
+    GUARD_DIR.mkdir(parents=True, exist_ok=True)
+    leases: dict[str, Any] = {}
+    if FRONTEND_LEASES_FILE.is_file():
+        try:
+            raw = json.loads(FRONTEND_LEASES_FILE.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                leases = {k: v for k, v in raw.items() if isinstance(v, dict) and float(v.get("lease_until_epoch") or 0) > now_ep}
+        except Exception:
+            leases = {}
+    leases[real_dir] = {
+        "dir": real_dir,
+        "task_id": task_id,
+        "lease_mode": "human_acceptance",
+        "lease_until_epoch": until_ep,
+    }
     try:
-        meta = json.loads(meta_file.read_text(encoding="utf-8"))
-        if meta.get("lease_mode") == "human_acceptance" and float(meta.get("lease_until_epoch") or 0) > time.time():
-            return str(meta.get("task_id") or "").strip()
+        FRONTEND_LEASES_FILE.write_text(json.dumps(leases, ensure_ascii=False, indent=2), encoding="utf-8")
     except Exception:
         pass
-    return ""
+
+
+def _release_frontend_human_lease(target_dir: str) -> None:
+    if not FRONTEND_LEASES_FILE.is_file():
+        return
+    real_dir = os.path.realpath(target_dir)
+    try:
+        raw = json.loads(FRONTEND_LEASES_FILE.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            return
+        kept = {
+            k: v
+            for k, v in raw.items()
+            if not (k == real_dir or k.startswith(real_dir + os.sep) or real_dir.startswith(k + os.sep))
+        }
+        FRONTEND_LEASES_FILE.write_text(json.dumps(kept, ensure_ascii=False, indent=2), encoding="utf-8")
+    except Exception:
+        pass
+
+
+def _active_human_acceptance_targets() -> tuple[set[str], set[str]]:
+    now_ep = time.time()
+    tasks: set[str] = set()
+    dirs: set[str] = set()
+    for meta_file in (
+        Path("/tmp/pf_local_backend_8897.meta.json"),
+        Path.home() / ".local" / "state" / "pf-backend-local" / "runtime_owner.json",
+    ):
+        if not meta_file.is_file():
+            continue
+        try:
+            meta = json.loads(meta_file.read_text(encoding="utf-8"))
+            if meta.get("lease_mode") == "human_acceptance" and float(meta.get("lease_until_epoch") or 0) > now_ep:
+                tid = str(meta.get("task_id") or "").strip()
+                if tid:
+                    tasks.add(tid)
+                bdir = str(meta.get("backend_dir") or "").strip()
+                if bdir and os.path.exists(bdir):
+                    dirs.add(os.path.realpath(bdir))
+        except Exception:
+            pass
+    if FRONTEND_LEASES_FILE.is_file():
+        try:
+            leases = json.loads(FRONTEND_LEASES_FILE.read_text(encoding="utf-8"))
+            if isinstance(leases, dict):
+                for entry in leases.values():
+                    if isinstance(entry, dict) and float(entry.get("lease_until_epoch") or 0) > now_ep:
+                        tid = str(entry.get("task_id") or "").strip()
+                        if tid:
+                            tasks.add(tid)
+                        ldir = str(entry.get("dir") or "").strip()
+                        if ldir:
+                            dirs.add(ldir)
+        except Exception:
+            pass
+    return tasks, dirs
+
+
+def _is_human_acceptance_protected(cwd_real: str, protected_tasks: set[str], protected_dirs: set[str]) -> bool:
+    if not cwd_real:
+        return False
+    for d in protected_dirs:
+        if cwd_real == d or cwd_real.startswith(d + os.sep) or d.startswith(cwd_real + os.sep):
+            return True
+    for tid in protected_tasks:
+        base_tid = re.sub(r"^([A-Z]+-\d+).*$", r"\1", tid)
+        if f"/{tid}/" in cwd_real or (base_tid and (f"/{base_tid}/" in cwd_real or f"/{base_tid}-" in cwd_real)):
+            return True
+    return False
 
 
 def cmd_start_frontend(args: argparse.Namespace) -> int:
@@ -1000,6 +1091,8 @@ def _cmd_start_frontend_locked(args: argparse.Namespace) -> int:
         port = args.port or (svc["ports"][0] if svc["ports"] else 0)
         code = _http_probe(port, health_path) if port else 0
         if code in (200, 301, 302, 304):
+            if getattr(args, "lease_mode", "auto_test") == "human_acceptance":
+                _record_frontend_human_lease(target, getattr(args, "lease_minutes", 120))
             res = {
                 "ok": True,
                 "action": "start-frontend",
@@ -1032,17 +1125,19 @@ def _cmd_start_frontend_locked(args: argparse.Namespace) -> int:
         if not s["cwd_exists"] or s["kind"] == "loop":
             kill_pids(s["pids"], dry_run=False)
     heavy = [s for s in services_after if s["cwd_exists"] and s["kind"] == "heavy_frontend"]
-    protected_task = _active_human_acceptance_task()
+    protected_tasks, protected_dirs = _active_human_acceptance_targets()
     allowed_existing = max(0, args.max_heavy - 1)
     if len(heavy) > allowed_existing:
         evictable = [
             s for s in heavy
-            if not (protected_task and f"/{protected_task}/" in os.path.realpath(s.get("cwd") or ""))
+            if not _is_human_acceptance_protected(os.path.realpath(s.get("cwd") or ""), protected_tasks, protected_dirs)
         ]
         evictable.sort(key=lambda s: (0 if s["estab"] == 0 else 1, -s["etime_sec"]))
         for s in evictable[: max(0, len(heavy) - allowed_existing)]:
             kill_pids(s["pids"], dry_run=False)
             log_event(f"start-frontend:evict root={s['root_pid']} ports={s['ports']} mem_mb={s['mem_mb']}")
+    if getattr(args, "lease_mode", "auto_test") == "human_acceptance":
+        _record_frontend_human_lease(target, getattr(args, "lease_minutes", 120))
 
     # Step 4: build zero-intrusion low-memory launch command
     port = args.port or (3000 if framework == "cra-rewired" else 0)
@@ -1211,6 +1306,8 @@ def main() -> int:
     p_sf.add_argument("--node-version", default="", help="Optional nvm node version override (e.g. v16.20.2)")
     p_sf.add_argument("--timeout", type=int, default=60, help="Startup readiness timeout in seconds")
     p_sf.add_argument("--restart", action="store_true", help="Force restart even if already running and healthy")
+    p_sf.add_argument("--lease-mode", choices=["auto_test", "human_acceptance"], default="auto_test", help="Protect human_acceptance frontend from background slot eviction")
+    p_sf.add_argument("--lease-minutes", type=int, default=120, help="Human acceptance lease duration in minutes")
 
     p_mp = sub.add_parser(
         "start-pf-micro-proxy",

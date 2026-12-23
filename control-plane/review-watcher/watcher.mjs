@@ -16,7 +16,7 @@
  *   8. One-shot catch-up ONLY on initial ready, reconnect ready, or OS sleep/wake jump.
  */
 
-import { realpathSync } from "node:fs";
+import { existsSync, readdirSync, realpathSync } from "node:fs";
 import {
   access,
   chmod,
@@ -258,7 +258,12 @@ export async function withStateLock(statePath, fn) {
             }
           }
         } catch {}
-        if (deadOwner || (!ownerAlive && Date.now() - st.mtimeMs > LOCK_STALE_MS)) {
+        const lockAgeMs = Date.now() - st.mtimeMs;
+        if (
+          deadOwner ||
+          (!ownerAlive && lockAgeMs > LOCK_STALE_MS) ||
+          (ownerAlive && lockAgeMs > 15 * 60 * 1000)
+        ) {
           await unlink(lockPath).catch(() => {});
           continue;
         }
@@ -503,6 +508,20 @@ export function getWorkspaceDirs(config) {
     for (const d of config.workspace_dirs) pushDir(d);
   }
   pushDir(config?.workspace_dir);
+  for (const baseDir of [...dirs]) {
+    const name = baseDir.split("/").filter(Boolean).pop() || "";
+    if (!/^pf_ws\d+$/.test(name)) continue;
+    const parent = dirname(baseDir);
+    try {
+      for (const sib of readdirSync(parent).sort()) {
+        if (!/^pf_ws\d+$/.test(sib)) continue;
+        const sibPath = join(parent, sib);
+        if (existsSync(join(sibPath, ".harness", "workspace.yaml"))) {
+          pushDir(sibPath);
+        }
+      }
+    } catch {}
+  }
   return dirs;
 }
 
@@ -709,8 +728,8 @@ export function extractAnchors(text, knownRepos = new Set()) {
     addRepoMr("", m[1]);
   }
 
-  // Standalone !3019 (Codeup / GitLab MR shorthand)
-  for (const m of s.matchAll(/(?:^|[\s(（【\[,:：])!(\d{3,6})\b/g)) {
+  // Standalone !3019 / !79 (Codeup / GitLab MR shorthand)
+  for (const m of s.matchAll(/(?:^|[\s(（【\[,:：])!(\d{2,6})\b/g)) {
     addRepoMr("", m[1]);
   }
 
@@ -1056,7 +1075,9 @@ export function parseCodeupNotification(msg, config) {
     }
 
     const anchors = extractAnchors(text);
-    if (anchors.bbs_nums.length === 0) {
+    const hasRecoverableMrAnchor =
+      Boolean(repo) && ((anchors.mr_ids && anchors.mr_ids.length > 0) || (anchors.repo_mr_refs && anchors.repo_mr_refs.length > 0));
+    if (anchors.bbs_nums.length === 0 && !hasRecoverableMrAnchor) {
       return {
         action: "ignore",
         reason: "codeup_merged_no_bbs",
@@ -2685,7 +2706,30 @@ export async function handleCodeupEvent({ msg, verdict, config, statePath, taskI
   const ts = nowIso();
 
   if (intent === "mr_merged") {
-    const { repo, author, merger, bbs_nums: bbsNums, declared_ends: declaredEnds = [] } = verdict.codeup;
+    const { repo, author, merger, bbs_nums: rawBbsNums, declared_ends: declaredEnds = [] } = verdict.codeup;
+    let bbsNums = Array.isArray(rawBbsNums) ? [...rawBbsNums] : [];
+    if (bbsNums.length === 0 && repo && verdict.anchors) {
+      const candidateMrIds = [
+        ...(verdict.anchors.repo_mr_refs || []).filter((r) => !r.repo || r.repo.toLowerCase() === repo.toLowerCase()).map((r) => r.id),
+        ...(verdict.anchors.mr_ids || []),
+      ];
+      for (const mrId of candidateMrIds) {
+        const hit = taskIndex.byRepoMr.get(`${repo.toLowerCase()}:${mrId}`);
+        if (hit?.bbs_num && !bbsNums.includes(hit.bbs_num)) {
+          bbsNums.push(hit.bbs_num);
+        }
+      }
+      if (bbsNums.length === 0 && candidateMrIds.length > 0) {
+        const resolved = await resolveUnknownMrViaCodeup({
+          anchors: { ...verdict.anchors, repo_mentions: [repo] },
+          config,
+          taskIndex,
+        });
+        if (resolved?.bbs_num) {
+          bbsNums.push(resolved.bbs_num);
+        }
+      }
+    }
     const convRes = await listProjectConversations(config.project_id);
     const convs = convRes.available ? convRes.conversations : [];
 

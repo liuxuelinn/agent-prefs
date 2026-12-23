@@ -600,6 +600,12 @@ def run_l2(cfg: dict, dry_run: bool, stats: dict) -> None:
                 skipped_dirty += 1
                 log(f"  [SKIP] {entry.name} ({age:.0f}d, {detail})")
                 continue
+            if git_dirs:
+                is_merged, merge_detail = check_repos_merged_to_master(entry, git_dirs, 0.0)
+                if not is_merged:
+                    skipped_dirty += 1
+                    log(f"  [SKIP] {entry.name} ({age:.0f}d, unmerged:{merge_detail})")
+                    continue
             mains = collect_main_git_dirs(git_dirs)
             remove_path(entry, dry_run, f"codex worktree {age:.0f}d, {detail}", stats)
             for m in mains:

@@ -1100,6 +1100,9 @@ test("handleCodeupEvent processes mr_merged cleanly without ReferenceError and r
       ...BASE_CONFIG,
       project_id: "proj_test",
       codeup: {
+        enabled: true,
+        sender_names: ["Codeup"],
+        merge_target_branches: ["master"],
         app_repo_map: { "批发后端": "pf-backend", "采购助手小程序": "cg-helper-wxapp" },
         manual_release_repos: ["cg-helper-wxapp"],
       },
@@ -1133,6 +1136,44 @@ test("handleCodeupEvent processes mr_merged cleanly without ReferenceError and r
     assert.ok(saved.processed_message_ids["msg_merged_3200"]);
     assert.deepEqual(saved.release_tracking["BBS-59888"].required_repos.sort(), ["cg-helper-wxapp", "pf-backend"]);
     assert.equal(saved.release_tracking["BBS-59888"].status, "partially_merged");
+
+    // Also test Codeup mr_merged notification WITHOUT BBS ID in title, resolved via byRepoMr
+    taskIndex.byRepoMr.set("cg-helper-wxapp:90", {
+      task_id: "BBS-59888",
+      bbs_num: "59888",
+      mr_refs: [
+        { repo: "pf-backend", id: "3200" },
+        { repo: "cg-helper-wxapp", id: "90" },
+      ],
+    });
+    const noBbsMsg = {
+      message_id: "msg_merged_90_nobbs",
+      sender: "Codeup",
+      sender_open_id: "bot_codeup",
+      conversation_id: "cid_codeup",
+      chat_type: "direct",
+      combined_text: [
+        "合并请求合并通知",
+        "仓库：cg-helper-wxapp",
+        "分支：lxl/fix -> master",
+        "作者：刘学林",
+        "用户：郁晓骏",
+        "标题：补充小程序手工上线改动 (!90)",
+      ].join("\n"),
+    };
+    const parsedNoBbs = parseCodeupNotification(noBbsMsg, cfg);
+    assert.equal(parsedNoBbs?.action, "codeup_event");
+    assert.equal(parsedNoBbs?.intent, "mr_merged");
+    await handleCodeupEvent({
+      msg: noBbsMsg,
+      verdict: parsedNoBbs,
+      config: cfg,
+      statePath,
+      taskIndex,
+    });
+    const saved2 = await loadState(statePath);
+    assert.equal(saved2.release_tracking["BBS-59888"].status, "merged");
+    assert.ok(saved2.release_tracking["BBS-59888"].merged_repos["cg-helper-wxapp"]);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
