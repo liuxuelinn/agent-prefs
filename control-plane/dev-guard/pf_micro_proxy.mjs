@@ -23,6 +23,7 @@ function parseArgs(argv) {
     port: 3031,
     managePort: 8095,
     host: 'pfzone.senguo.me',
+    bind: '127.0.0.1',
     upstream: 'https://pftest.senguo.me',
     backend: 'http://127.0.0.1:8897',
     cacheBust: `local_${Date.now()}`,
@@ -48,6 +49,11 @@ function parseArgs(argv) {
     } else if (k === '--cache-bust' && v) {
       opts.cacheBust = v;
       i += 1;
+    } else if (k === '--bind' && v) {
+      opts.bind = v;
+      i += 1;
+    } else if (k === '--lan') {
+      opts.bind = '0.0.0.0';
     }
   }
   return opts;
@@ -62,10 +68,12 @@ const reOrigin = new RegExp(`https?:\\/\\/${upstreamHostEscaped}`, 'g');
 const localCashierBase = `http://${cfg.host}:${cfg.port}/cashierdesk`;
 const localApiBase = `http://${cfg.host}:${cfg.managePort}/proxy`;
 
+const ALLOWED_ORIGIN_RE = /^https?:\/\/(?:(?:[a-z0-9-]+\.)?senguo\.(?:me|cc)|localhost|127\.0\.0\.1)(?::\d+)?$/i;
+
 function buildCorsHeaders(req) {
-  const origin = req.headers.origin || '*';
+  const reqOrigin = String(req.headers.origin || '').trim();
+  const originAllowed = Boolean(reqOrigin && ALLOWED_ORIGIN_RE.test(reqOrigin));
   const headers = {
-    'access-control-allow-origin': origin,
     'access-control-allow-methods': 'GET, POST, PUT, PATCH, DELETE, OPTIONS, HEAD',
     'access-control-allow-headers':
       req.headers['access-control-request-headers'] ||
@@ -73,7 +81,8 @@ function buildCorsHeaders(req) {
     'access-control-max-age': '600',
     vary: 'Origin',
   };
-  if (origin !== '*') {
+  if (originAllowed) {
+    headers['access-control-allow-origin'] = reqOrigin;
     headers['access-control-allow-credentials'] = 'true';
   }
   return headers;
@@ -220,8 +229,8 @@ const server = http.createServer((req, res) => {
   }
 });
 
-server.listen(cfg.port, '0.0.0.0', () => {
+server.listen(cfg.port, cfg.bind, () => {
   console.log(
-    `[pf_micro_proxy] listening=0.0.0.0:${cfg.port} host=${cfg.host} manage_port=${cfg.managePort} upstream=${cfg.upstream} backend=${cfg.backend} cache_bust=${cfg.cacheBust}`,
+    `[pf_micro_proxy] listening=${cfg.bind}:${cfg.port} host=${cfg.host} manage_port=${cfg.managePort} upstream=${cfg.upstream} backend=${cfg.backend} cache_bust=${cfg.cacheBust}`,
   );
 });

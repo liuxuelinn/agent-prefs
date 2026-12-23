@@ -191,8 +191,65 @@ def strip_status_prefix(title, strip_merged_suffix=False):
     return cleaned
 
 
+def _resolve_bbs_conversation_id(bbs_id, fallback_conv_id=""):
+    num = re.sub(r"^BBS-", "", str(bbs_id or "").strip(), flags=re.I)
+    if not num.isdigit():
+        return fallback_conv_id
+    bbs_re = re.compile(r"\bBBS-%s\b" % re.escape(num), re.I)
+    tag_target = "bbs:%s" % num
+
+    if fallback_conv_id:
+        try:
+            info = _call_conversation_service("GetConversation", {"conversationId": fallback_conv_id})
+            conv = info.get("conversation") if isinstance(info, dict) and "conversation" in info else info
+            ann = (conv or {}).get("annotations") or {}
+            meta = (conv or {}).get("metadata") or {}
+            st = (conv or {}).get("state") or {}
+            tags = [str(t).lower() for t in (list(meta.get("tags") or []) + list(ann.get("tags") or []))]
+            title = str(ann.get("title") or st.get("summary") or "")
+            if tag_target in tags or bbs_re.search(title):
+                return fallback_conv_id
+        except Exception:
+            pass
+
+    page_token = ""
+    for _ in range(5):
+        req = {"pageSize": 100, "includeArchived": False}
+        proj = (os.environ.get("ANTIGRAVITY_PROJECT_ID") or "").strip()
+        if proj:
+            req["projectId"] = proj
+        if page_token:
+            req["pageToken"] = page_token
+        res = _call_conversation_service("ListConversations", req)
+        for conv in (res.get("conversations") or []):
+            ann = conv.get("annotations") or {}
+            if ann.get("archived"):
+                continue
+            meta = conv.get("metadata") or {}
+            st = conv.get("state") or {}
+            tags = [str(t).lower() for t in (list(meta.get("tags") or []) + list(ann.get("tags") or []))]
+            title = str(ann.get("title") or st.get("summary") or "")
+            if tag_target in tags or bbs_re.search(title):
+                return str(conv.get("id") or "").strip()
+        page_token = str(res.get("nextPageToken") or "").strip()
+        if not page_token:
+            break
+    return ""
+
+
 def cmd_set_status(args):
-    conv_id = (args.conversation_id or os.environ.get("ANTIGRAVITY_CONVERSATION_ID") or "").strip()
+    explicit_cid = (args.conversation_id or "").strip()
+    env_cid = (os.environ.get("ANTIGRAVITY_CONVERSATION_ID") or "").strip()
+    bbs_id = (getattr(args, "bbs_id", "") or "").strip()
+    if explicit_cid:
+        conv_id = explicit_cid
+    elif bbs_id:
+        conv_id = _resolve_bbs_conversation_id(bbs_id, fallback_conv_id=env_cid)
+        if not conv_id:
+            print(json.dumps({"ok": True, "skipped": True, "reason": "no_matching_bbs_conversation", "bbs_id": bbs_id}, ensure_ascii=False))
+            return 0
+    else:
+        conv_id = env_cid
     if not conv_id:
         print(json.dumps({"ok": False, "error": "missing conversation_id"}, ensure_ascii=False))
         return 1
@@ -433,6 +490,7 @@ def main(argv=None):
     p_st.add_argument("status", choices=sorted(STATUS_LABELS.keys()))
     p_st.add_argument("--title", default="", help="Optional clean base title (defaults to preserving current title)")
     p_st.add_argument("--conversation-id", default="", help="Override conversation ID (defaults to ANTIGRAVITY_CONVERSATION_ID)")
+    p_st.add_argument("--bbs-id", default="", help="Target the conversation owning BBS-<id> instead of unrelated current conversation")
 
     p_log = sub.add_parser("log-correction", help="Record a user correction for preference learning")
     p_log.add_argument("--domain", required=True, help="Domain (canonical: %s)" % ", ".join(CANONICAL_DOMAINS))

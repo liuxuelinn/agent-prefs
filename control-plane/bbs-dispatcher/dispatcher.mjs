@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 
 import { realpathSync } from "node:fs";
-import { access, chmod, mkdir, open, readFile, readdir, readlink, rename, unlink, writeFile } from "node:fs/promises";
+import { access, chmod, mkdir, open, readFile, readdir, readlink, rename, stat, unlink, writeFile } from "node:fs/promises";
 import { createServer } from "node:net";
 import { spawn, execFile } from "node:child_process";
 import { promisify } from "node:util";
@@ -371,6 +371,27 @@ export async function saveStateAtomic(state, statePath = DEFAULT_STATE_PATH) {
   await rename(tmp, statePath);
 }
 
+async function isStaleLockFile(lockPath, maxAgeMs = 120000) {
+  try {
+    const [rawPid, st] = await Promise.all([
+      readFile(lockPath, "utf-8").catch(() => ""),
+      stat(lockPath),
+    ]);
+    const pid = Number(String(rawPid || "").trim());
+    if (Number.isInteger(pid) && pid > 0) {
+      try {
+        process.kill(pid, 0);
+      } catch (err) {
+        if (err?.code === "ESRCH") return true;
+      }
+    }
+    if (maxAgeMs > 0 && Date.now() - st.mtimeMs > maxAgeMs) return true;
+  } catch (err) {
+    if (err?.code === "ENOENT") return false;
+  }
+  return false;
+}
+
 async function withStateLock(statePath, fn) {
   const lockPath = `${statePath}.lock`;
   await mkdir(dirname(lockPath), { recursive: true, mode: 0o700 });
@@ -383,6 +404,10 @@ async function withStateLock(statePath, fn) {
       break;
     } catch (err) {
       if (err?.code !== "EEXIST") throw err;
+      if (await isStaleLockFile(lockPath, 120000)) {
+        await unlink(lockPath).catch(() => {});
+        continue;
+      }
       await sleep(150);
     }
   }
@@ -493,9 +518,9 @@ export function extractTaskRepoTargets(eventsText, knownRepoNames) {
     if (!val) continue;
 
     if (artType === "master_mr") {
-      // e.g. https://codeup.aliyun.com/senguo/senguo-pf/pf-backend/change/2956
-      const m = val.match(/\/([A-Za-z0-9_.-]+)\/change\/(\d+)/);
-      if (m) {
+      // Scan both value and summary (multi-repo tasks put sibling MR URLs in summary)
+      const combined = `${val} ${String(ev?.payload?.summary || "")}`;
+      for (const m of combined.matchAll(/\/([A-Za-z0-9_.-]+)\/change\/(\d+)/g)) {
         const entry = ensureRepo(m[1]);
         if (entry) entry.mrIds.add(m[2]);
       }
@@ -1219,7 +1244,7 @@ async function cmdRun(args) {
     verifyTasksMasterMerge(config?.dispatch?.workspace_dir, harnessTasks, config),
   ]);
 
-  const runCore = async () => {
+  if (args.dryRun) {
     const state = await loadState(args.statePath);
     const plan = computeSlotPlan({
       candidates,
@@ -1230,47 +1255,43 @@ async function cmdRun(args) {
       masterMergeStatus: mergeCheck.statusMap,
       limitOverride: args.limit,
     });
+    return {
+      ok: true,
+      mode: "dry_run",
+      bbs_source: bbsRes.source,
+      user: { id: bbsRes.user_id, name: bbsRes.user_name },
+      conversation_api_available: convRes.available,
+      git_fetch_warnings: mergeCheck.warnings,
+      fetched_raw: bbsRes.items.length,
+      matched_candidates: candidates.length,
+      ...plan,
+    };
+  }
 
-    if (args.dryRun) {
-      return {
-        ok: true,
-        mode: "dry_run",
-        bbs_source: bbsRes.source,
-        user: { id: bbsRes.user_id, name: bbsRes.user_name },
-        conversation_api_available: convRes.available,
-        git_fetch_warnings: mergeCheck.warnings,
-        fetched_raw: bbsRes.items.length,
-        matched_candidates: candidates.length,
-        ...plan,
-      };
-    }
+  if (!convRes.available) {
+    process.exitCode = 1;
+    return {
+      ok: false,
+      status: "conversation_api_unavailable",
+      reason: convRes.reason,
+      hint: "需要在 Antigravity Agent 会话或已注入 ANTIGRAVITY_LS_ADDRESS / ANTIGRAVITY_CSRF_TOKEN 的环境中执行真实派发。",
+    };
+  }
 
-    if (!convRes.available) {
-      process.exitCode = 1;
-      return {
-        ok: false,
-        status: "conversation_api_unavailable",
-        reason: convRes.reason,
-        hint: "需要在 Antigravity Agent 会话或已注入 ANTIGRAVITY_LS_ADDRESS / ANTIGRAVITY_CSRF_TOKEN 的环境中执行真实派发。",
-      };
-    }
-
-    const dispatched = [];
-    const errors = [];
-    const projectId = config?.dispatch?.project_id || process.env.ANTIGRAVITY_PROJECT_ID || "";
-    const model = config?.dispatch?.model || "pro";
-    const baseTags = config?.dispatch?.tags || ["bbs-auto"];
-
-    for (const task of plan.to_dispatch) {
-      const templateVars = {
-        ...task,
-        workspace_dir: config?.dispatch?.workspace_dir || "",
-      };
-      const title = renderTemplate(config.dispatch.title_template, templateVars);
-      const prompt = renderTemplate(config.dispatch.prompt_template, templateVars);
-      const tags = [...new Set([...baseTags, `bbs:${task.id}`])];
-
-      // Reserve in state before calling API to prevent duplicate dispatch on crash.
+  // Phase 1: Atomically compute plan and reserve pending dispatched entries under short state lock
+  const plan = await withStateLock(args.statePath, async () => {
+    const state = await loadState(args.statePath);
+    const computed = computeSlotPlan({
+      candidates,
+      harnessTasks,
+      conversations: convRes.conversations,
+      state,
+      config,
+      masterMergeStatus: mergeCheck.statusMap,
+      limitOverride: args.limit,
+    });
+    const nowIso = new Date().toISOString();
+    for (const task of computed.to_dispatch) {
       state.dispatched[task.id] = {
         id: task.id,
         title: task.title,
@@ -1278,51 +1299,79 @@ async function cmdRun(args) {
         priority_label: task.priority_label,
         assigned_at: task.assigned_at,
         status: "pending",
-        dispatched_at: new Date().toISOString(),
+        dispatched_at: nowIso,
         conversation_id: null,
       };
-      await saveStateAtomic(state, args.statePath);
-
-      try {
-        const payload = {
-          title,
-          model,
-          tags,
-          prompt: [{ text: prompt }],
-        };
-        if (projectId) payload.projectId = projectId;
-
-        const created = await callConversationService("CreateConversation", payload);
-        const convId = created?.conversation?.id || null;
-        state.dispatched[task.id].status = "dispatched";
-        state.dispatched[task.id].conversation_id = convId;
-        await saveStateAtomic(state, args.statePath);
-        dispatched.push({ id: task.id, title, conversation_id: convId, priority: task.priority_label, assigned_at: task.assigned_at });
-      } catch (err) {
-        delete state.dispatched[task.id];
-        await saveStateAtomic(state, args.statePath);
-        errors.push({ id: task.id, title: task.title, error: err?.message || String(err) });
-      }
     }
+    if (computed.to_dispatch.length > 0) {
+      await saveStateAtomic(state, args.statePath);
+    }
+    return computed;
+  });
 
-    return {
-      ok: errors.length === 0,
-      mode: "live",
-      bbs_source: bbsRes.source,
-      user: { id: bbsRes.user_id, name: bbsRes.user_name },
-      max_parallel: plan.max_parallel,
-      slot_mode: plan.slot_mode,
-      active_before: plan.active_count,
-      dispatched_count: dispatched.length,
-      active_after: plan.active_count + dispatched.length,
-      dispatched,
-      deferred_count: plan.deferred.length,
-      skipped_count: plan.skipped.length,
-      errors,
+  // Phase 2: Perform external CreateConversation RPCs OUTSIDE state lock so slow RPCs never block lock
+  const dispatched = [];
+  const errors = [];
+  const projectId = config?.dispatch?.project_id || process.env.ANTIGRAVITY_PROJECT_ID || "";
+  const model = config?.dispatch?.model || "pro";
+  const baseTags = config?.dispatch?.tags || ["bbs-auto"];
+
+  for (const task of plan.to_dispatch) {
+    const templateVars = {
+      ...task,
+      workspace_dir: config?.dispatch?.workspace_dir || "",
     };
-  };
+    const title = renderTemplate(config.dispatch.title_template, templateVars);
+    const prompt = renderTemplate(config.dispatch.prompt_template, templateVars);
+    const tags = [...new Set([...baseTags, `bbs:${task.id}`])];
 
-  return args.dryRun ? runCore() : withStateLock(args.statePath, runCore);
+    try {
+      const payload = {
+        title,
+        model,
+        tags,
+        prompt: [{ text: prompt }],
+      };
+      if (projectId) payload.projectId = projectId;
+
+      const created = await callConversationService("CreateConversation", payload);
+      const convId = created?.conversation?.id || null;
+      await withStateLock(args.statePath, async () => {
+        const s = await loadState(args.statePath);
+        if (s.dispatched[task.id]) {
+          s.dispatched[task.id].status = "dispatched";
+          s.dispatched[task.id].conversation_id = convId;
+          await saveStateAtomic(s, args.statePath);
+        }
+      });
+      dispatched.push({ id: task.id, title, conversation_id: convId, priority: task.priority_label, assigned_at: task.assigned_at });
+    } catch (err) {
+      await withStateLock(args.statePath, async () => {
+        const s = await loadState(args.statePath);
+        if (s.dispatched[task.id]?.status === "pending") {
+          delete s.dispatched[task.id];
+          await saveStateAtomic(s, args.statePath);
+        }
+      });
+      errors.push({ id: task.id, title: task.title, error: err?.message || String(err) });
+    }
+  }
+
+  return {
+    ok: errors.length === 0,
+    mode: "live",
+    bbs_source: bbsRes.source,
+    user: { id: bbsRes.user_id, name: bbsRes.user_name },
+    max_parallel: plan.max_parallel,
+    slot_mode: plan.slot_mode,
+    active_before: plan.active_count,
+    dispatched_count: dispatched.length,
+    active_after: plan.active_count + dispatched.length,
+    dispatched,
+    deferred_count: plan.deferred.length,
+    skipped_count: plan.skipped.length,
+    errors,
+  };
 }
 
 async function cmdStatus(args) {

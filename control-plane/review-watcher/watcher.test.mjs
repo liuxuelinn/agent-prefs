@@ -30,6 +30,7 @@ import {
   cmdCompleteBroadcast,
   cmdRegister,
   resolveReviewerIdentity,
+  isReleaseReadyForPostDeploy,
   loadState,
   saveStateAtomic,
 } from "./watcher.mjs";
@@ -994,4 +995,79 @@ test("buildTaskIndex indexes multiple workspaces and cmdRegister auto-fills revi
     await rm(ws2, { recursive: true, force: true });
     await rm(cfgDir, { recursive: true, force: true });
   }
+});
+
+test("isReleaseReadyForPostDeploy handles mixed auto-deploy + manual-release repos and classifyMessage matches processing tasks", () => {
+  const manual = ["cg-helper-wxapp", "pf_cashier_tablet"];
+  // Mixed: server deployed, client NOT merged -> false
+  assert.equal(
+    isReleaseReadyForPostDeploy({
+      requiredRepos: ["pf-backend", "cg-helper-wxapp"],
+      mergedRepos: { "pf-backend": "t1" },
+      deployedRepos: { "pf-backend": "t2" },
+      manualReleaseRepos: manual,
+    }),
+    false
+  );
+  // Mixed: client merged, server NOT deployed -> false
+  assert.equal(
+    isReleaseReadyForPostDeploy({
+      requiredRepos: ["pf-backend", "cg-helper-wxapp"],
+      mergedRepos: { "pf-backend": "t1", "cg-helper-wxapp": "t2" },
+      deployedRepos: {},
+      manualReleaseRepos: manual,
+    }),
+    false
+  );
+  // Mixed: server deployed AND client merged -> true
+  assert.equal(
+    isReleaseReadyForPostDeploy({
+      requiredRepos: ["pf-backend", "cg-helper-wxapp"],
+      mergedRepos: { "pf-backend": "t1", "cg-helper-wxapp": "t2" },
+      deployedRepos: { "pf-backend": "t3" },
+      manualReleaseRepos: manual,
+    }),
+    true
+  );
+  // Unmapped end -> fail-safe false
+  assert.equal(
+    isReleaseReadyForPostDeploy({
+      requiredRepos: ["pf-backend", "unmapped:新应用"],
+      mergedRepos: { "pf-backend": "t1" },
+      deployedRepos: { "pf-backend": "t2" },
+      manualReleaseRepos: manual,
+    }),
+    false
+  );
+
+  // Follow-up reviewer message without explicit anchor still matches task in 'processing' status
+  const state = defaultState();
+  state.watched_tasks["BBS-59999"] = {
+    task_id: "BBS-59999",
+    mr_refs: [{ repo: "pf-backend", id: "3999" }],
+    reviewer_name: "郁晓骏",
+    reviewer_open_id: "open_yuxiaojun",
+    dingtalk_conversation_id: "cid_direct_yxj",
+    chat_type: "direct",
+    status: "processing",
+  };
+  const taskIndex = {
+    entries: [{ task_id: "BBS-59999", bbs_num: "59999", mr_refs: [{ repo: "pf-backend", id: "3999" }] }],
+    byBbsNum: new Map([["59999", { task_id: "BBS-59999", bbs_num: "59999", mr_refs: [{ repo: "pf-backend", id: "3999" }] }]]),
+    byRepoMr: new Map(),
+    byMrId: new Map(),
+    knownRepos: new Set(["pf-backend"]),
+  };
+  const msg = flattenMessage({
+    type: "user_im_message_receive_o2o_all",
+    message_id: "m_followup",
+    conversation_id: "cid_direct_yxj",
+    sender: "郁晓骏",
+    sender_open_dingtalk_id: "open_yuxiaojun",
+    content: "另外第三处事务回滚边界也麻烦顺便修一下",
+    chat_type: "direct",
+  });
+  const verdict = classifyMessage({ msg, config: BASE_CONFIG, taskIndex, state });
+  assert.equal(verdict.action, "trigger");
+  assert.equal(verdict.target?.task_id, "BBS-59999");
 });

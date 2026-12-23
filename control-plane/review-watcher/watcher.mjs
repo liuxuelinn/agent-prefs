@@ -240,8 +240,23 @@ export async function withStateLock(statePath, fn) {
     } catch (err) {
       if (err?.code !== "EEXIST") throw err;
       try {
-        const st = await stat(lockPath);
-        if (Date.now() - st.mtimeMs > LOCK_STALE_MS) {
+        const [rawLock, st] = await Promise.all([
+          readFile(lockPath, "utf-8").catch(() => ""),
+          stat(lockPath),
+        ]);
+        let deadOwner = false;
+        try {
+          const parsedLock = JSON.parse(rawLock);
+          const lockPid = Number(parsedLock?.pid);
+          if (Number.isInteger(lockPid) && lockPid > 0) {
+            try {
+              process.kill(lockPid, 0);
+            } catch (killErr) {
+              if (killErr?.code === "ESRCH") deadOwner = true;
+            }
+          }
+        } catch {}
+        if (deadOwner || Date.now() - st.mtimeMs > LOCK_STALE_MS) {
           await unlink(lockPath).catch(() => {});
           continue;
         }
@@ -712,9 +727,11 @@ export function extractAnchors(text, knownRepos = new Set()) {
   };
 }
 
+const ACTIVE_WATCH_STATUSES = new Set(["waiting_review", "processing", "verifying_pass", "awaiting_user"]);
+
 function getWatchedEntries(state) {
   return Object.values(state?.watched_tasks || {}).filter(
-    (w) => w && w.status === "waiting_review"
+    (w) => w && ACTIVE_WATCH_STATUSES.has(w.status)
   );
 }
 
@@ -2044,7 +2061,8 @@ async function executeDispatchItem(item, { config, statePath, taskIndex }) {
   if (intent === "post_deploy_verify" && item?.enqueued_at) {
     const enqAgeMs = Date.now() - (Date.parse(item.enqueued_at) || 0);
     if (enqAgeMs > 60_000 && bbsNum) {
-      const refreshedPrepare = await runBroadcastPrepare(bbsNum, config);
+      const wsForRefresh = entry?.workspace_dir || config.workspace_dir;
+      const refreshedPrepare = await runBroadcastPrepare(bbsNum, { ...config, workspace_dir: wsForRefresh });
       if (refreshedPrepare?.stage === "already_online") {
         item = { ...item, prepare_result: refreshedPrepare };
       }
@@ -2193,14 +2211,39 @@ async function executeDispatchItem(item, { config, statePath, taskIndex }) {
       deliveryMode = "self_dm_no_conv";
     }
   } catch (err) {
+    const nextRetry = Number(item.retry_count || 0) + 1;
+    const maxRetries = 3;
     await withStateLock(statePath, async () => {
       const state = await loadState(statePath);
       if (state.active_triggers[taskId]?.status === "dispatching") {
         delete state.active_triggers[taskId];
       }
       state.stats.last_error = err?.message || String(err);
+      if (nextRetry <= maxRetries) {
+        const backoffMs = nextRetry * 15_000;
+        const existing = state.pending_queue.find((q) => q.task_id === taskId && q.intent === intent);
+        if (existing) {
+          existing.retry_count = Math.max(Number(existing.retry_count || 0), nextRetry);
+          existing.not_before_ms = Date.now() + backoffMs;
+        } else {
+          state.pending_queue.push({
+            ...item,
+            retry_count: nextRetry,
+            enqueued_at: item.enqueued_at || nowIso(),
+            not_before_ms: Date.now() + backoffMs,
+          });
+        }
+      } else {
+        state.stats.dispatch_permanently_failed = Number(state.stats.dispatch_permanently_failed || 0) + 1;
+      }
       await saveStateAtomic(state, statePath);
     });
+    if (nextRetry > maxRetries) {
+      await sendSelfDm({
+        text: `[审查监听告警] ${taskId}（${intent}）连续 ${maxRetries} 次唤醒会话失败：${String(err?.message || err).slice(0, 180)}`,
+        config,
+      }).catch(() => {});
+    }
     throw err;
   }
 
@@ -2438,7 +2481,7 @@ async function runCatchup({ config, statePath, reason, onEvent }) {
   if (!config?.catchup?.enabled) return;
   const state = await loadState(statePath);
   const targets = Object.values(state.watched_tasks || {}).filter(
-    (w) => w && w.status === "waiting_review" && (w.dingtalk_conversation_id || w.reviewer_open_id)
+    (w) => w && ACTIVE_WATCH_STATUSES.has(w.status) && (w.dingtalk_conversation_id || w.reviewer_open_id)
   );
   // Also include Codeup bot direct chats so merge/deploy notifications missed during sleep/disconnect are recovered
   for (const botOpenId of config?.codeup?.sender_open_ids || []) {
@@ -2528,6 +2571,61 @@ async function runCatchup({ config, statePath, reason, onEvent }) {
     await saveStateAtomic(s, statePath);
   });
   logInfo("Catch-up completed", { reason, recovered });
+}
+
+export function isReleaseReadyForPostDeploy({
+  requiredRepos = [],
+  mergedRepos = {},
+  deployedRepos = {},
+  deployedApps = {},
+  declaredEnds = [],
+  manualReleaseRepos = [],
+}) {
+  const req = Array.isArray(requiredRepos) ? requiredRepos : [];
+  if (req.some((r) => String(r || "").startsWith("unmapped:"))) return false;
+  if (req.length === 0) {
+    return Object.keys(deployedApps || {}).length >= Math.max(1, (declaredEnds || []).length);
+  }
+  const { autoDeployRepos, manualRepos } = partitionDeployTargets(req, manualReleaseRepos);
+  if (autoDeployRepos.length === 0 && manualRepos.length === 0) return false;
+  const autoReady = autoDeployRepos.every((r) => Boolean(deployedRepos?.[r]));
+  const manualReady = manualRepos.every((r) => Boolean(mergedRepos?.[r]) || Boolean(deployedRepos?.[r]));
+  return autoReady && manualReady;
+}
+
+async function enqueueOrDispatchPostDeploy({
+  dispatchPayload,
+  settleDelayMs = 0,
+  config,
+  statePath,
+  taskIndex,
+}) {
+  if (settleDelayMs > 0) {
+    await withStateLock(statePath, async () => {
+      const s = await loadState(statePath);
+      const existing = s.pending_queue.find(
+        (q) => q.task_id === dispatchPayload.task_id && q.intent === "post_deploy_verify"
+      );
+      if (!existing) {
+        s.pending_queue.push({
+          ...dispatchPayload,
+          enqueued_at: nowIso(),
+          not_before_ms: Date.now() + settleDelayMs,
+        });
+        s.stats.triggers_queued += 1;
+      }
+      for (const m of dispatchPayload.messages || []) {
+        if (m?.message_id) s.processed_message_ids[m.message_id] = nowIso();
+      }
+      await saveStateAtomic(s, statePath);
+    });
+    logInfo("Durably scheduled post-deploy verification in pending_queue", {
+      taskId: dispatchPayload.task_id,
+      settleDelayMs,
+    });
+    return;
+  }
+  await executeDispatchItem(dispatchPayload, { config, statePath, taskIndex });
 }
 
 async function updateConversationTitleZeroToken(bbsNum, config, { stage = "deployed", cachedConv = null } = {}) {
@@ -2687,43 +2785,56 @@ async function handleCodeupEvent({ msg, verdict, config, statePath, taskIndex })
         nextTitle: titleResult?.nextTitle || null,
       });
 
-      // Pure manual-release task (e.g. mini-program / tablet only, zero server autoDeployRepos):
-      // Codeup never sends mr_deployed for client repos, so dispatch post-deploy prepare/reminder once all MRs merge.
-      const { autoDeployRepos: mergedAutoRepos, manualRepos: mergedManualRepos } = partitionDeployTargets(
+      const { manualRepos: mergedManualRepos } = partitionDeployTargets(
         snapshot.required_repos,
         config?.codeup?.manual_release_repos
       );
+      const releaseReadyOnMerge = isReleaseReadyForPostDeploy({
+        requiredRepos: snapshot.required_repos,
+        mergedRepos: finalMergedRepos,
+        deployedRepos: snapshot.deployed_repos || {},
+        deployedApps: snapshot.deployed_apps || {},
+        declaredEnds,
+        manualReleaseRepos: config?.codeup?.manual_release_repos,
+      });
       if (
         allMerged &&
-        mergedAutoRepos.length === 0 &&
         mergedManualRepos.length > 0 &&
+        releaseReadyOnMerge &&
         config?.post_deploy?.enabled &&
         config?.post_deploy?.mode === "verify_and_prepare"
       ) {
+        await updateConversationTitleZeroToken(bbsNum, config, {
+          stage: "deployed",
+          cachedConv: convMatch?.needs_verify ? null : convMatch?.conversation || null,
+        });
         const lastTrigMs = Date.parse(snapshot.post_deploy_triggered_at || "");
         const recentlyTriggered = !Number.isNaN(lastTrigMs) && Date.now() - lastTrigMs < 30 * 60 * 1000;
         if (!recentlyTriggered) {
           const wsForBroadcast = entry?.workspace_dir || config.workspace_dir;
           const prepareRes = await runBroadcastPrepare(bbsNum, { ...config, workspace_dir: wsForBroadcast });
           const prodTestShops = await loadProdTestShops(config);
-          executeDispatchItem(
-            {
+          await enqueueOrDispatchPostDeploy({
+            dispatchPayload: {
               task_id: taskId,
               intent: "post_deploy_verify",
               reviewer_name: "Codeup",
               reviewer_open_id: msg.sender_open_id,
               conversation_id: msg.conversation_id,
               chat_type: msg.chat_type,
-              deployed_apps: [],
-              deployed_repos: [],
+              deployed_apps: Object.keys(snapshot.deployed_apps || {}),
+              deployed_repos: Object.keys(snapshot.deployed_repos || {}),
               manual_release_repos: mergedManualRepos,
               prepare_result: prepareRes,
               prod_test_shops: prodTestShops,
               messages: msg.message_id ? [msg] : [],
             },
-            { config, statePath, taskIndex }
-          ).catch((err) => {
-            logErr("Pure manual-release post-deploy dispatch failed", { taskId, error: err?.message });
+            settleDelayMs: 0,
+            config,
+            statePath,
+            taskIndex,
+          }).catch((err) => {
+            logErr("Manual/mixed release post-deploy dispatch failed", { taskId, error: err?.message });
           });
         }
       }
@@ -2783,24 +2894,27 @@ async function handleCodeupEvent({ msg, verdict, config, statePath, taskIndex })
         if (repo) rec.deployed_repos[repo] = ts;
         rec.updated_at = ts;
         s.release_tracking[taskId] = rec;
-        if (msg.message_id) s.processed_message_ids[msg.message_id] = ts;
         await saveStateAtomic(s, statePath);
         return {
           requiredRepos: [...(rec.required_repos || [])],
+          mergedRepos: { ...(rec.merged_repos || {}) },
           deployedApps: { ...(rec.deployed_apps || {}) },
           deployedRepos: { ...(rec.deployed_repos || {}) },
         };
       });
 
-      const { autoDeployRepos, manualRepos } = partitionDeployTargets(
+      const { manualRepos } = partitionDeployTargets(
         updatedRec.requiredRepos,
         config?.codeup?.manual_release_repos
       );
-      const allDeployed =
-        updatedRec.requiredRepos.length > 0
-          ? autoDeployRepos.length > 0 &&
-            autoDeployRepos.every((r) => Boolean(updatedRec.deployedRepos[r]))
-          : Object.keys(updatedRec.deployedApps).length >= Math.max(1, (declaredEnds || []).length);
+      const allDeployed = isReleaseReadyForPostDeploy({
+        requiredRepos: updatedRec.requiredRepos,
+        mergedRepos: updatedRec.mergedRepos,
+        deployedRepos: updatedRec.deployedRepos,
+        deployedApps: updatedRec.deployedApps,
+        declaredEnds,
+        manualReleaseRepos: config?.codeup?.manual_release_repos,
+      });
 
       let titleResult = null;
       if (allDeployed) {
@@ -2901,31 +3015,27 @@ async function handleCodeupEvent({ msg, verdict, config, statePath, taskIndex })
           });
         } else if (config?.post_deploy?.mode === "verify_and_prepare") {
           const settleDelayMs = Number(config?.post_deploy?.settle_delay_ms || 0);
-          const triggerPostDeploy = async () => {
-            if (settleDelayMs > 0) {
-              logInfo("Waiting post-deploy settle delay before triggering verification", { taskId, settleDelayMs });
-              await sleep(settleDelayMs);
-            }
-            const prodTestShops = await loadProdTestShops(config);
-            await executeDispatchItem(
-              {
-                task_id: taskId,
-                intent: "post_deploy_verify",
-                reviewer_name: "Codeup",
-                reviewer_open_id: msg.sender_open_id,
-                conversation_id: msg.conversation_id,
-                chat_type: msg.chat_type,
-                deployed_apps: postDeployMeta.deployedApps,
-                deployed_repos: postDeployMeta.deployedRepos,
-                manual_release_repos: manualRepos,
-                prepare_result: prepareRes,
-                prod_test_shops: prodTestShops,
-                messages: msg.message_id ? [msg] : [],
-              },
-              { config, statePath, taskIndex }
-            );
-          };
-          triggerPostDeploy().catch((err) => {
+          const prodTestShops = await loadProdTestShops(config);
+          await enqueueOrDispatchPostDeploy({
+            dispatchPayload: {
+              task_id: taskId,
+              intent: "post_deploy_verify",
+              reviewer_name: "Codeup",
+              reviewer_open_id: msg.sender_open_id,
+              conversation_id: msg.conversation_id,
+              chat_type: msg.chat_type,
+              deployed_apps: postDeployMeta.deployedApps,
+              deployed_repos: postDeployMeta.deployedRepos,
+              manual_release_repos: manualRepos,
+              prepare_result: prepareRes,
+              prod_test_shops: prodTestShops,
+              messages: msg.message_id ? [msg] : [],
+            },
+            settleDelayMs,
+            config,
+            statePath,
+            taskIndex,
+          }).catch((err) => {
             logErr("Post-deploy dispatch failed", { taskId, error: err?.message });
           });
         }
@@ -3056,7 +3166,18 @@ async function cmdDaemon(args) {
     const preState = await loadState(args.statePath);
     if (!preState.pending_queue || preState.pending_queue.length === 0) return;
 
-    const toPrune = await computePrunedTriggerIds(preState.active_triggers);
+    const nowMs = Date.now();
+    const hasDueCandidate = preState.pending_queue.some(
+      (q) => !q?.not_before_ms || nowMs >= Number(q.not_before_ms)
+    );
+    if (!hasDueCandidate) return;
+
+    const [toPrune, convRes] = await Promise.all([
+      computePrunedTriggerIds(preState.active_triggers),
+      listProjectConversations(config.project_id),
+    ]);
+    const convs = convRes.available ? convRes.conversations : null;
+
     const poppedItem = await withStateLock(args.statePath, async () => {
       const s = await loadState(args.statePath);
       let changed = false;
@@ -3072,9 +3193,23 @@ async function cmdDaemon(args) {
       }
       const activeCount = Object.keys(s.active_triggers || {}).length;
       if (activeCount < Number(config.max_concurrent || 2)) {
-        const next = s.pending_queue.shift();
-        await saveStateAtomic(s, args.statePath);
-        return next;
+        const curMs = Date.now();
+        const idx = s.pending_queue.findIndex((q) => {
+          if (!q) return false;
+          if (q.not_before_ms && curMs < Number(q.not_before_ms)) return false;
+          if (q.task_id && s.active_triggers[q.task_id]) return false;
+          if (convs && q.task_id) {
+            const bbsNum = normalizeBbsNum(q.task_id);
+            const matched = bbsNum ? pickTargetConversation(bbsNum, convs)?.conversation : null;
+            if (matched?.state?.runState === "RUN_STATE_RUNNING") return false;
+          }
+          return true;
+        });
+        if (idx >= 0) {
+          const [next] = s.pending_queue.splice(idx, 1);
+          await saveStateAtomic(s, args.statePath);
+          return next;
+        }
       }
       if (changed) await saveStateAtomic(s, args.statePath);
       return null;
@@ -3083,7 +3218,7 @@ async function cmdDaemon(args) {
     if (poppedItem) {
       const taskIndex = await buildTaskIndex(getWorkspaceDirs(config));
       executeDispatchItem(poppedItem, { config, statePath: args.statePath, taskIndex }).catch((err) => {
-        logErr("Failed draining queue item", { taskId: poppedItem?.task_id, error: err?.message });
+        logErr("Failed draining queue item (requeued if retries remain)", { taskId: poppedItem?.task_id, error: err?.message });
       });
     }
   };

@@ -21,7 +21,19 @@ CONTROL_PLANE_ALLOWLIST = {
 }
 
 SECRET_GUARD_RE = re.compile(
-    r"(?:sk-[A-Za-z0-9]{20,}|AIza[A-Za-z0-9_-]{20,}|Bearer\s+[A-Za-z0-9._-]{20,}|\"api_key\"\s*:\s*\"[^\"]+\")"
+    r"(?:"
+    r"sk-[A-Za-z0-9_-]{20,}"
+    r"|gh[pousr]_[A-Za-z0-9]{20,}"
+    r"|github_pat_[A-Za-z0-9_]{20,}"
+    r"|figd_[A-Za-z0-9_-]{20,}"
+    r"|LTAI[A-Za-z0-9]{12,}"
+    r"|AKIA[0-9A-Z]{16}"
+    r"|AIza[A-Za-z0-9_-]{20,}"
+    r"|-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----"
+    r"|Bearer\s+[A-Za-z0-9._-]{20,}"
+    r"|x-antigravity-csrf-token\s*[:=]\s*[A-Za-z0-9._-]{12,}"
+    r"|\"api_key\"\s*:\s*\"[^\"]+\""
+    r")"
 )
 
 
@@ -70,6 +82,14 @@ def main():
     status = run_git("status", "--porcelain").stdout.strip()
     if status:
         run_git("add", "-A")
+        staged_diff = run_git("diff", "--cached", "-U0").stdout
+        for line in staged_diff.splitlines():
+            if not line.startswith("+") or line.startswith("+++") or "SECRET_GUARD_RE" in line or 'r"|' in line:
+                continue
+            if SECRET_GUARD_RE.search(line):
+                run_git("reset", check=False)
+                print("ABORT sync_remote: secret pattern detected in staged diff!", file=sys.stderr)
+                return 2
         ts = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
         res = run_git("commit", "-m", f"chore(agent-prefs): checkpoint local changes & control-plane {ts}", check=False)
         if res.returncode != 0 and "nothing to commit" not in (res.stdout + res.stderr).lower():
