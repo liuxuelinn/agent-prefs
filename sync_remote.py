@@ -66,6 +66,17 @@ def mirror_control_plane():
                 shutil.copy2(src_file, dst_file)
 
 
+    disk_guard = Path.home() / ".local" / "bin" / "dev-disk-guard"
+    if disk_guard.is_file():
+        dg_text = disk_guard.read_text(encoding="utf-8", errors="replace")
+        if not SECRET_GUARD_RE.search(dg_text):
+            dg_dst_dir = CONTROL_PLANE_DIR / "dev-disk-guard"
+            dg_dst_dir.mkdir(parents=True, exist_ok=True)
+            dg_dst = dg_dst_dir / "dev-disk-guard"
+            if (not dg_dst.is_file()) or dg_dst.read_text(encoding="utf-8", errors="replace") != dg_text:
+                shutil.copy2(disk_guard, dg_dst)
+
+
 def run_git(*args, check=True):
     return subprocess.run(
         ["git", "-C", str(REPO_DIR), *args],
@@ -83,12 +94,18 @@ def main():
     if status:
         run_git("add", "-A")
         staged_diff = run_git("diff", "--cached", "-U0").stdout
+        cur_file = ""
         for line in staged_diff.splitlines():
-            if not line.startswith("+") or line.startswith("+++") or "SECRET_GUARD_RE" in line or 'r"|' in line:
+            if line.startswith("+++ b/"):
+                cur_file = line[len("+++ b/"):].strip()
+                continue
+            if not line.startswith("+") or line.startswith("+++"):
+                continue
+            if cur_file == "sync_remote.py" and ("SECRET_GUARD_RE" in line or 'r"|' in line):
                 continue
             if SECRET_GUARD_RE.search(line):
                 run_git("reset", check=False)
-                print("ABORT sync_remote: secret pattern detected in staged diff!", file=sys.stderr)
+                print(f"ABORT sync_remote: secret pattern detected in staged diff ({cur_file})!", file=sys.stderr)
                 return 2
         ts = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
         res = run_git("commit", "-m", f"chore(agent-prefs): checkpoint local changes & control-plane {ts}", check=False)

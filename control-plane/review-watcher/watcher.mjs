@@ -244,6 +244,7 @@ export async function withStateLock(statePath, fn) {
           readFile(lockPath, "utf-8").catch(() => ""),
           stat(lockPath),
         ]);
+        let ownerAlive = false;
         let deadOwner = false;
         try {
           const parsedLock = JSON.parse(rawLock);
@@ -251,12 +252,13 @@ export async function withStateLock(statePath, fn) {
           if (Number.isInteger(lockPid) && lockPid > 0) {
             try {
               process.kill(lockPid, 0);
+              ownerAlive = true;
             } catch (killErr) {
               if (killErr?.code === "ESRCH") deadOwner = true;
             }
           }
         } catch {}
-        if (deadOwner || Date.now() - st.mtimeMs > LOCK_STALE_MS) {
+        if (deadOwner || (!ownerAlive && Date.now() - st.mtimeMs > LOCK_STALE_MS)) {
           await unlink(lockPath).catch(() => {});
           continue;
         }
@@ -2557,8 +2559,16 @@ async function runCatchup({ config, statePath, reason, onEvent }) {
           create_time: rm.createTime || nowIso(),
           chat_type: isGroup ? "group" : "direct",
         };
-        recovered += 1;
-        await onEvent(syntheticEvent);
+        try {
+          await onEvent(syntheticEvent);
+          recovered += 1;
+        } catch (itemErr) {
+          logWarn("Catch-up message handler failed", {
+            taskId: w.task_id,
+            messageId: rm.messageId,
+            error: itemErr?.message,
+          });
+        }
       }
     } catch (err) {
       logWarn("Catch-up failed for target", { taskId: w.task_id, targetVal, error: err?.message });
@@ -2670,12 +2680,12 @@ async function checkPrMergedInCodeup(repo, mrId, config, workspaceOverride = "")
   }
 }
 
-async function handleCodeupEvent({ msg, verdict, config, statePath, taskIndex }) {
+export async function handleCodeupEvent({ msg, verdict, config, statePath, taskIndex }) {
   const intent = verdict.intent;
   const ts = nowIso();
 
   if (intent === "mr_merged") {
-    const { repo, author, merger, bbs_nums: bbsNums } = verdict.codeup;
+    const { repo, author, merger, bbs_nums: bbsNums, declared_ends: declaredEnds = [] } = verdict.codeup;
     const convRes = await listProjectConversations(config.project_id);
     const convs = convRes.available ? convRes.conversations : [];
 
@@ -2723,7 +2733,6 @@ async function handleCodeupEvent({ msg, verdict, config, statePath, taskIndex })
         if (merger) rec.last_merger = merger;
         rec.updated_at = ts;
         s.release_tracking[taskId] = rec;
-        if (msg.message_id) s.processed_message_ids[msg.message_id] = ts;
         await saveStateAtomic(s, statePath);
         return { ...rec, merged_repos: { ...rec.merged_repos } };
       });
@@ -2838,6 +2847,13 @@ async function handleCodeupEvent({ msg, verdict, config, statePath, taskIndex })
           });
         }
       }
+    }
+    if (msg?.message_id) {
+      await withStateLock(statePath, async () => {
+        const s = await loadState(statePath);
+        s.processed_message_ids[msg.message_id] = nowIso();
+        await saveStateAtomic(s, statePath);
+      });
     }
     return;
   }

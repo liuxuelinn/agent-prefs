@@ -31,6 +31,7 @@ import {
   cmdRegister,
   resolveReviewerIdentity,
   isReleaseReadyForPostDeploy,
+  handleCodeupEvent,
   loadState,
   saveStateAtomic,
 } from "./watcher.mjs";
@@ -1070,4 +1071,69 @@ test("isReleaseReadyForPostDeploy handles mixed auto-deploy + manual-release rep
   const verdict = classifyMessage({ msg, config: BASE_CONFIG, taskIndex, state });
   assert.equal(verdict.action, "trigger");
   assert.equal(verdict.target?.task_id, "BBS-59999");
+});
+
+test("handleCodeupEvent processes mr_merged cleanly without ReferenceError and records merged_repos & processed_message_ids", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "watcher-codeup-merged-"));
+  try {
+    const statePath = join(dir, "state.json");
+    const taskIndex = {
+      entries: [{ task_id: "BBS-59888", bbs_num: "59888", mr_refs: [{ repo: "pf-backend", id: "3200" }, { repo: "cg-helper-wxapp", id: "90" }] }],
+      byBbsNum: new Map([
+        [
+          "59888",
+          {
+            task_id: "BBS-59888",
+            bbs_num: "59888",
+            mr_refs: [
+              { repo: "pf-backend", id: "3200" },
+              { repo: "cg-helper-wxapp", id: "90" },
+            ],
+          },
+        ],
+      ]),
+      byRepoMr: new Map(),
+      byMrId: new Map(),
+      knownRepos: new Set(["pf-backend", "cg-helper-wxapp"]),
+    };
+    const cfg = {
+      ...BASE_CONFIG,
+      project_id: "proj_test",
+      codeup: {
+        app_repo_map: { "批发后端": "pf-backend", "采购助手小程序": "cg-helper-wxapp" },
+        manual_release_repos: ["cg-helper-wxapp"],
+      },
+      post_deploy: { enabled: false, mode: "off" },
+    };
+    const msg = {
+      message_id: "msg_merged_3200",
+      sender: "Codeup",
+      sender_open_id: "bot_codeup",
+      conversation_id: "cid_codeup",
+      chat_type: "direct",
+    };
+    await handleCodeupEvent({
+      msg,
+      verdict: {
+        action: "codeup_event",
+        intent: "mr_merged",
+        codeup: {
+          repo: "pf-backend",
+          author: "刘学林",
+          merger: "郁晓骏",
+          bbs_nums: ["59888"],
+          declared_ends: ["批发后端", "采购助手小程序"],
+        },
+      },
+      config: cfg,
+      statePath,
+      taskIndex,
+    });
+    const saved = await loadState(statePath);
+    assert.ok(saved.processed_message_ids["msg_merged_3200"]);
+    assert.deepEqual(saved.release_tracking["BBS-59888"].required_repos.sort(), ["cg-helper-wxapp", "pf-backend"]);
+    assert.equal(saved.release_tracking["BBS-59888"].status, "partially_merged");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
 });

@@ -268,19 +268,30 @@ export function computeSlotPlan({
   const skipped = [];
   const eligible = [];
 
+  const nowMs = Date.now();
+  const PENDING_RESERVATION_TTL_MS = 10 * 60 * 1000;
   for (const task of candidates || []) {
     if (ignoredMap[task.id]) {
       skipped.push({ id: task.id, title: task.title, reason: "ignored" });
       continue;
     }
-    if (dispatchedMap[task.id]) {
-      skipped.push({
-        id: task.id,
-        title: task.title,
-        reason: "already_dispatched",
-        conversation_id: dispatchedMap[task.id].conversation_id || null,
-      });
-      continue;
+    const dispEntry = dispatchedMap[task.id];
+    if (dispEntry) {
+      const dispMs = Date.parse(dispEntry.dispatched_at || "");
+      const isExpiredPending =
+        dispEntry.status === "pending" &&
+        !dispEntry.conversation_id &&
+        !activeSlots.has(task.id) &&
+        (!Number.isFinite(dispMs) || nowMs - dispMs > PENDING_RESERVATION_TTL_MS);
+      if (!isExpiredPending) {
+        skipped.push({
+          id: task.id,
+          title: task.title,
+          reason: "already_dispatched",
+          conversation_id: dispEntry.conversation_id || null,
+        });
+        continue;
+      }
     }
     if (wipCfg.skip_existing_harness_tasks !== false && allHarnessIds.has(task.id)) {
       skipped.push({ id: task.id, title: task.title, reason: "exists_in_harness" });
@@ -381,6 +392,7 @@ async function isStaleLockFile(lockPath, maxAgeMs = 120000) {
     if (Number.isInteger(pid) && pid > 0) {
       try {
         process.kill(pid, 0);
+        return false;
       } catch (err) {
         if (err?.code === "ESRCH") return true;
       }

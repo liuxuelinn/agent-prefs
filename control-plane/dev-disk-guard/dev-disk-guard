@@ -1,0 +1,772 @@
+#!/usr/bin/env python3
+"""
+dev-disk-guard: Watermark-based automatic disk space guard for macOS dev environments.
+
+Levels:
+  L1 (Daily, always safe): app updater leftovers, stale temp/logs, brew/yarn/docker build cache.
+  L2 (Low watermark, default < 60 GB free): clean git-clean Codex worktrees (>14d),
+     idle workspace build outputs (>21d), old IDE/browser caches (>14d).
+  L3 (Redline alert, default < 35 GB free): macOS desktop notification with Top hogs.
+
+Safety invariants:
+  - Never deletes source code, .git directories, dirty git worktrees, Documents/Desktop/Downloads,
+    IM chat data (DingTalk/WeChat), or Claude vm_bundles.
+  - Supports --dry-run to preview every action without deleting anything.
+"""
+
+import argparse
+import datetime
+import fcntl
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from typing import List, Tuple, Optional
+
+HOME = Path.home()
+CONFIG_DIR = HOME / ".config" / "dev-disk-guard"
+CONFIG_FILE = CONFIG_DIR / "config.json"
+STATE_DIR = HOME / ".local" / "state" / "dev-disk-guard"
+STATE_FILE = STATE_DIR / "state.json"
+LOG_FILE = STATE_DIR / "guard.log"
+LOCK_FILE = STATE_DIR / "guard.lock"
+
+DEFAULT_CONFIG = {
+    "l2_threshold_gb": 60,
+    "l3_alert_gb": 35,
+    "l1_interval_hours": 24,
+    "alert_cooldown_hours": 12,
+    "codex_worktree_merged_max_age_days": 2,
+    "codex_worktree_max_age_days": 14,
+    "workspace_artifact_max_age_days": 21,
+    "clean_idle_node_modules": False,
+    "node_modules_max_age_days": 30,
+    "cache_max_age_days": 14,
+    "workspace_roots": [
+        str(HOME / "Work" / "producer_code"),
+        str(HOME / "Work" / "pf_code"),
+    ],
+}
+
+# Explicit safe whitelist prefixes for any deletion
+ALLOWED_DELETE_ROOTS = [
+    HOME / "Library" / "Caches",
+    HOME / "Library" / "Logs",
+    HOME / ".codex" / "worktrees",
+    HOME / ".codex" / ".tmp",
+    HOME / ".codex" / "cache",
+    HOME / "Work",
+    HOME / ".npm" / "_cacache",
+    HOME / ".gradle" / "caches",
+]
+
+# Updater leftover caches that are always safe to remove completely
+UPDATER_LEFTOVER_DIRS = [
+    HOME / "Library" / "Caches" / "dev.pencil.desktop.ShipIt",
+    HOME / "Library" / "Caches" / "pen-updater",
+    HOME / "Library" / "Caches" / "com.tencent.workbuddy.mac.BundleMigration",
+]
+
+# Pure build output directory names inside idle workspaces (never source code)
+BUILD_ARTIFACT_NAMES = {
+    "dist",
+    "build",
+    ".vite",
+    ".parcel-cache",
+    ".turbo",
+    ".dart_tool",
+    ".next",
+    ".nuxt",
+    "__pycache__",
+}
+
+
+def now_str() -> str:
+    return datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+
+def log(msg: str, quiet: bool = False) -> None:
+    line = f"[{now_str()}] {msg}"
+    if not quiet:
+        print(line)
+    try:
+        STATE_DIR.mkdir(parents=True, exist_ok=True)
+        with open(LOG_FILE, "a", encoding="utf-8") as f:
+            f.write(line + "\n")
+    except Exception:
+        pass
+
+
+def load_config() -> dict:
+    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    if not CONFIG_FILE.exists():
+        with open(CONFIG_FILE, "w", encoding="utf-8") as f:
+            json.dump(DEFAULT_CONFIG, f, indent=2, ensure_ascii=False)
+        return dict(DEFAULT_CONFIG)
+    try:
+        with open(CONFIG_FILE, "r", encoding="utf-8") as f:
+            user_cfg = json.load(f)
+        merged = dict(DEFAULT_CONFIG)
+        merged.update(user_cfg)
+        return merged
+    except Exception:
+        return dict(DEFAULT_CONFIG)
+
+
+def load_state() -> dict:
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    if not STATE_FILE.exists():
+        return {}
+    try:
+        with open(STATE_FILE, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+
+def save_state(state: dict) -> None:
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    tmp = STATE_FILE.with_suffix(".tmp")
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(state, f, indent=2, ensure_ascii=False)
+    tmp.replace(STATE_FILE)
+
+
+def get_disk_stats() -> Tuple[float, float, float, float]:
+    """Returns (total_gb, used_gb, free_gb, used_pct) for /System/Volumes/Data or /."""
+    target = "/System/Volumes/Data" if os.path.exists("/System/Volumes/Data") else "/"
+    st = os.statvfs(target)
+    total = st.f_blocks * st.f_frsize
+    free = st.f_bavail * st.f_frsize
+    used = total - free
+    gb = 1024 ** 3
+    used_pct = (used / total * 100.0) if total > 0 else 0.0
+    return total / gb, used / gb, free / gb, used_pct
+
+
+def dir_size_bytes(path: Path) -> int:
+    """Fast directory size via macOS du -sk (tolerates partial permission errors)."""
+    if not path.exists():
+        return 0
+    try:
+        res = subprocess.run(
+            ["du", "-sk", str(path)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=90,
+        )
+        if res.stdout.strip():
+            kb = int(res.stdout.strip().splitlines()[-1].split()[0])
+            return kb * 1024
+        return 0
+    except Exception:
+        return 0
+
+
+def fmt_size(num_bytes: int) -> str:
+    if num_bytes >= 1024 ** 3:
+        return f"{num_bytes / (1024 ** 3):.2f} GB"
+    if num_bytes >= 1024 ** 2:
+        return f"{num_bytes / (1024 ** 2):.1f} MB"
+    if num_bytes >= 1024:
+        return f"{num_bytes / 1024:.0f} KB"
+    return f"{num_bytes} B"
+
+
+def is_path_allowed(target: Path) -> bool:
+    try:
+        resolved = target.resolve()
+    except Exception:
+        return False
+    if resolved == HOME or resolved == Path("/"):
+        return False
+    for root in ALLOWED_DELETE_ROOTS:
+        try:
+            r_root = root.resolve()
+            if resolved == r_root:
+                # Never delete the root container itself, only children inside it
+                continue
+            resolved.relative_to(r_root)
+            return True
+        except ValueError:
+            continue
+    return False
+
+
+def remove_path(target: Path, dry_run: bool, reason: str, stats: dict) -> int:
+    if not target.exists():
+        return 0
+    if not is_path_allowed(target):
+        log(f"  [BLOCKED] Refused to delete path outside whitelist: {target}")
+        return 0
+    size = dir_size_bytes(target)
+    if dry_run:
+        log(f"  [DRY-RUN] Would remove {fmt_size(size):>9} | {target} ({reason})")
+        stats["bytes"] += size
+        stats["count"] += 1
+        return size
+    try:
+        if target.is_symlink() or target.is_file():
+            target.unlink()
+        else:
+            shutil.rmtree(target)
+        log(f"  [REMOVED] {fmt_size(size):>9} | {target} ({reason})")
+        stats["bytes"] += size
+        stats["count"] += 1
+        return size
+    except Exception as e:
+        log(f"  [ERROR] Failed to remove {target}: {e}")
+        return 0
+
+
+def latest_mtime_days(path: Path, max_depth: int = 2) -> float:
+    """Estimate how many days ago a directory was last modified (checking top levels)."""
+    now = time.time()
+    latest = 0.0
+    try:
+        latest = max(latest, path.stat().st_mtime)
+    except Exception:
+        return 0.0
+
+    def walk_depth(p: Path, depth: int) -> None:
+        nonlocal latest
+        if depth <= 0:
+            return
+        try:
+            with os.scandir(p) as it:
+                for entry in it:
+                    try:
+                        mt = entry.stat(follow_symlinks=False).st_mtime
+                        if mt > latest:
+                            latest = mt
+                        if entry.is_dir(follow_symlinks=False) and entry.name not in {"node_modules", ".git"}:
+                            walk_depth(Path(entry.path), depth - 1)
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+
+    if path.is_dir():
+        walk_depth(path, max_depth)
+    return max(0.0, (now - latest) / 86400.0)
+
+
+def find_worktree_git_repos(entry: Path) -> List[Path]:
+    git_dirs: List[Path] = []
+    if (entry / ".git").exists():
+        git_dirs.append(entry)
+    else:
+        try:
+            for child in entry.iterdir():
+                if child.is_dir() and (child / ".git").exists():
+                    git_dirs.append(child)
+        except Exception:
+            pass
+    return git_dirs
+
+
+def check_worktree_clean(entry: Path) -> Tuple[bool, str, List[Path]]:
+    """
+    Verify all git repos inside a Codex worktree entry (depth 0 or 1) are clean.
+    Returns (is_clean, detail, git_repos).
+    """
+    git_dirs = find_worktree_git_repos(entry)
+    if not git_dirs:
+        return True, "no-git-repo", []
+
+    for repo in git_dirs:
+        try:
+            res = subprocess.run(
+                ["git", "-C", str(repo), "status", "--porcelain"],
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            if res.returncode != 0:
+                return False, f"git-error({repo.name})", git_dirs
+            if res.stdout.strip():
+                return False, f"dirty({repo.name})", git_dirs
+        except Exception:
+            return False, f"git-timeout({repo.name})", git_dirs
+    return True, f"clean({len(git_dirs)} repo)", git_dirs
+
+
+def extract_task_id(entry: Path, repo: Path) -> Optional[str]:
+    """Extract 5-6 digit task/BBS id from branch name, HEAD subject, or worktree folder name."""
+    candidates = [entry.name]
+    try:
+        br = subprocess.run(
+            ["git", "-C", str(repo), "branch", "--show-current"],
+            capture_output=True, text=True, timeout=5,
+        )
+        if br.returncode == 0 and br.stdout.strip():
+            candidates.insert(0, br.stdout.strip())
+        subj = subprocess.run(
+            ["git", "-C", str(repo), "log", "-1", "--format=%s"],
+            capture_output=True, text=True, timeout=5,
+        )
+        if subj.returncode == 0 and subj.stdout.strip():
+            candidates.insert(1, subj.stdout.strip())
+    except Exception:
+        pass
+
+    for text in candidates:
+        # Prefer explicit #54688# pattern first, then standalone 5-6 digit task id (not YYYYMMDD)
+        m = re.search(r"#(\d{5,6})#", text)
+        if m:
+            return m.group(1)
+        for m2 in re.finditer(r"(?<!\d)(\d{5,6})(?!\d)", text):
+            num = m2.group(1)
+            # Exclude YYMMDD dates like 261130 or 261202
+            if not num.startswith(("202", "260", "261", "250", "251")):
+                return num
+    return None
+
+
+def check_repos_merged_to_master(
+    entry: Path, git_dirs: List[Path], merged_days: float
+) -> Tuple[bool, str]:
+    """
+    Return True only if every git repo in git_dirs is confirmed merged into master/main
+    for at least `merged_days` days.
+    Supports both:
+      1) Standard merge / fast-forward (git merge-base --is-ancestor HEAD origin/master)
+      2) Squash merge (matching #<task_id># commit on origin/master with master_ts >= head_ts
+         and now - master_ts >= merged_days)
+    """
+    if not git_dirs:
+        return False, "no-git-repo"
+
+    master_refs = [
+        "refs/remotes/origin/master",
+        "refs/remotes/origin/main",
+        "refs/heads/master",
+        "refs/heads/main",
+    ]
+    now_ts = time.time()
+    min_age_sec = merged_days * 86400.0
+    details: List[str] = []
+
+    for repo in git_dirs:
+        ref_found = None
+        for ref in master_refs:
+            chk = subprocess.run(
+                ["git", "-C", str(repo), "rev-parse", "--verify", "--quiet", ref],
+                capture_output=True, text=True, timeout=10,
+            )
+            if chk.returncode == 0:
+                ref_found = ref
+                break
+        if not ref_found:
+            return False, f"no-master-ref({repo.name})"
+
+        short_ref = ref_found.replace("refs/remotes/", "").replace("refs/heads/", "")
+
+        # Get HEAD commit timestamp
+        head_ts_res = subprocess.run(
+            ["git", "-C", str(repo), "log", "-1", "--format=%ct"],
+            capture_output=True, text=True, timeout=10,
+        )
+        if head_ts_res.returncode != 0 or not head_ts_res.stdout.strip().isdigit():
+            return False, f"bad-head({repo.name})"
+        head_ts = int(head_ts_res.stdout.strip())
+
+        # Method 1: Direct git ancestry (merge commit / fast-forward)
+        anc = subprocess.run(
+            ["git", "-C", str(repo), "merge-base", "--is-ancestor", "HEAD", ref_found],
+            capture_output=True, text=True, timeout=10,
+        )
+        if anc.returncode == 0:
+            if (now_ts - head_ts) >= min_age_sec:
+                details.append(f"ancestor->{short_ref}")
+                continue
+            return False, f"merged-too-recent({repo.name})"
+
+        # Method 2: Squash-merge detection via task ID on master commit history
+        task_id = extract_task_id(entry, repo)
+        if not task_id:
+            return False, f"unmerged-no-taskid({repo.name})"
+
+        log_res = subprocess.run(
+            [
+                "git", "-C", str(repo), "log", ref_found,
+                "-n", "250", "--format=%ct\t%s",
+            ],
+            capture_output=True, text=True, timeout=15,
+        )
+        if log_res.returncode != 0:
+            return False, f"log-failed({repo.name})"
+
+        matched_master_ts: Optional[int] = None
+        pat = re.compile(rf"(?:#|\b){re.escape(task_id)}(?:#|\b)")
+        for line in log_res.stdout.splitlines():
+            parts = line.split("\t", 1)
+            if len(parts) != 2 or not parts[0].isdigit():
+                continue
+            ts = int(parts[0])
+            subj = parts[1]
+            if pat.search(subj):
+                matched_master_ts = ts
+                break  # newest matching commit on master
+
+        if matched_master_ts is None:
+            return False, f"unmerged({repo.name}, #{task_id})"
+
+        # Safety: master merge commit must be at/after worktree HEAD (allow 1h clock/rebase slack)
+        if matched_master_ts < head_ts - 3600:
+            return False, f"newer-commits-after-merge({repo.name}, #{task_id})"
+
+        merged_age_days = (now_ts - matched_master_ts) / 86400.0
+        if (now_ts - matched_master_ts) < min_age_sec:
+            return False, f"merged-{merged_age_days:.1f}d<{merged_days:.0f}d({repo.name}, #{task_id})"
+
+        details.append(f"squash-#{task_id}->{short_ref} ({merged_age_days:.1f}d ago)")
+
+    return True, ", ".join(details)
+
+
+def fetch_master_quietly(main_repos: List[Path], dry_run: bool) -> None:
+    """Best-effort quiet fetch of origin/master for parent repos (15s timeout, offline-safe)."""
+    if dry_run:
+        return
+    for repo in main_repos:
+        try:
+            subprocess.run(
+                ["git", "-C", str(repo), "fetch", "origin", "master", "--quiet"],
+                capture_output=True, timeout=15,
+            )
+        except Exception:
+            pass
+
+
+def collect_main_git_dirs(git_dirs: List[Path]) -> List[Path]:
+    """Resolve parent repo common git dirs so we can run `git worktree prune` after deletion."""
+    mains: List[Path] = []
+    for repo in git_dirs:
+        git_file = repo / ".git"
+        if git_file.is_file():
+            try:
+                content = git_file.read_text(encoding="utf-8", errors="ignore").strip()
+                if content.startswith("gitdir:"):
+                    gd = Path(content.split("gitdir:", 1)[1].strip())
+                    if not gd.is_absolute():
+                        gd = (repo / gd).resolve()
+                    # Typical layout: <main_repo>/.git/worktrees/<name>
+                    if gd.parent.name == "worktrees" and gd.parent.parent.name == ".git":
+                        main_repo = gd.parent.parent.parent
+                        if main_repo.exists() and main_repo not in mains:
+                            mains.append(main_repo)
+            except Exception:
+                pass
+    return mains
+
+
+def prune_main_repos(main_repos: List[Path], dry_run: bool) -> None:
+    if dry_run:
+        return
+    for repo in main_repos:
+        try:
+            subprocess.run(
+                ["git", "-C", str(repo), "worktree", "prune"],
+                capture_output=True,
+                timeout=15,
+            )
+        except Exception:
+            pass
+
+
+def run_cmd_safe(cmd: List[str], dry_run: bool, label: str) -> None:
+    if not shutil.which(cmd[0]):
+        return
+    if dry_run:
+        log(f"  [DRY-RUN] Would run: {' '.join(cmd)} ({label})")
+        return
+    try:
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+        if res.returncode == 0:
+            log(f"  [CMD OK] {label}")
+        else:
+            log(f"  [CMD SKIP] {label} (exit {res.returncode})")
+    except Exception as e:
+        log(f"  [CMD ERR] {label}: {e}")
+
+
+def run_l1(cfg: dict, dry_run: bool, stats: dict) -> None:
+    log("=== L1: Daily Safe Cache & Leftover Cleanup ===")
+    # 1. App updater leftovers
+    for d in UPDATER_LEFTOVER_DIRS:
+        if d.exists():
+            remove_path(d, dry_run, "updater leftover cache", stats)
+
+    # 2. Codex .tmp files older than 7 days
+    codex_tmp = HOME / ".codex" / ".tmp"
+    if codex_tmp.exists():
+        for child in codex_tmp.iterdir():
+            age = latest_mtime_days(child, max_depth=1)
+            if age >= 7:
+                remove_path(child, dry_run, f"codex tmp {age:.0f}d old", stats)
+
+    # 3. Old ~/Library/Logs files (>30 days, >10MB)
+    logs_dir = HOME / "Library" / "Logs"
+    if logs_dir.exists():
+        for child in logs_dir.iterdir():
+            age = latest_mtime_days(child, max_depth=1)
+            if age >= 30 and dir_size_bytes(child) >= 10 * 1024 * 1024:
+                remove_path(child, dry_run, f"old log {age:.0f}d", stats)
+
+    # 4. Homebrew cleanup (only if brew exists)
+    run_cmd_safe(["brew", "cleanup", "--prune=14", "-s"], dry_run, "Homebrew cache cleanup (>14d)")
+
+    # 5. Docker build cache cleanup ONLY if Docker daemon is currently running
+    if shutil.which("docker"):
+        try:
+            chk = subprocess.run(["docker", "info"], capture_output=True, timeout=5)
+            if chk.returncode == 0:
+                run_cmd_safe(
+                    ["docker", "builder", "prune", "--filter", "until=168h", "-f"],
+                    dry_run,
+                    "Docker build cache (>7d)",
+                )
+        except Exception:
+            pass
+
+    # 6. Codex worktrees already merged into master (>2 days, git-clean)
+    merged_days = float(cfg.get("codex_worktree_merged_max_age_days", 2))
+    wt_root = HOME / ".codex" / "worktrees"
+    if wt_root.exists():
+        # Refresh parent repos' origin/master once before checking (skipped in dry-run)
+        all_mains: List[Path] = []
+        for entry in wt_root.iterdir():
+            if entry.is_dir() and not entry.name.startswith("."):
+                for m in collect_main_git_dirs(find_worktree_git_repos(entry)):
+                    if m not in all_mains:
+                        all_mains.append(m)
+        fetch_master_quietly(all_mains, dry_run)
+
+        pruned_mains: List[Path] = []
+        merged_count = 0
+        for entry in sorted(wt_root.iterdir()):
+            if not entry.is_dir() or entry.name.startswith("."):
+                continue
+            age = latest_mtime_days(entry, max_depth=2)
+            if age < merged_days:
+                continue
+            is_clean, clean_detail, git_dirs = check_worktree_clean(entry)
+            if not is_clean or not git_dirs:
+                continue
+            is_merged, merge_detail = check_repos_merged_to_master(entry, git_dirs, merged_days)
+            if is_merged:
+                mains = collect_main_git_dirs(git_dirs)
+                remove_path(entry, dry_run, f"merged worktree {age:.0f}d, {merge_detail}", stats)
+                merged_count += 1
+                stats.setdefault("handled_worktrees", set()).add(str(entry))
+                for m in mains:
+                    if m not in pruned_mains:
+                        pruned_mains.append(m)
+        prune_main_repos(pruned_mains, dry_run)
+        log(f"  [SUMMARY] Merged-to-master Codex worktrees (>{merged_days:.0f}d): {merged_count} matched")
+
+
+def run_l2(cfg: dict, dry_run: bool, stats: dict) -> None:
+    log("=== L2: Low-Watermark Dev Artifact & Worktree Cleanup ===")
+    wt_days = float(cfg["codex_worktree_max_age_days"])
+    ws_days = float(cfg["workspace_artifact_max_age_days"])
+    cache_days = float(cfg["cache_max_age_days"])
+
+    # 1. Clean old & git-clean ~/.codex/worktrees/* (fallback for unmerged/empty >14d)
+    wt_root = HOME / ".codex" / "worktrees"
+    if wt_root.exists():
+        skipped_dirty = 0
+        skipped_recent = 0
+        handled = stats.get("handled_worktrees", set())
+        pruned_mains: List[Path] = []
+        for entry in sorted(wt_root.iterdir()):
+            if not entry.is_dir() or entry.name.startswith("."):
+                continue
+            if str(entry) in handled:
+                continue
+            age = latest_mtime_days(entry, max_depth=2)
+            if age < wt_days:
+                skipped_recent += 1
+                continue
+            is_clean, detail, git_dirs = check_worktree_clean(entry)
+            if not is_clean:
+                skipped_dirty += 1
+                log(f"  [SKIP] {entry.name} ({age:.0f}d, {detail})")
+                continue
+            mains = collect_main_git_dirs(git_dirs)
+            remove_path(entry, dry_run, f"codex worktree {age:.0f}d, {detail}", stats)
+            for m in mains:
+                if m not in pruned_mains:
+                    pruned_mains.append(m)
+        prune_main_repos(pruned_mains, dry_run)
+        log(f"  [SUMMARY] Codex worktrees (>{wt_days:.0f}d): skipped {skipped_recent} recent (<{wt_days:.0f}d), {skipped_dirty} dirty/protected")
+
+    # 2. Clean build outputs inside idle workspaces (>ws_days untouched)
+    for root_str in cfg.get("workspace_roots", []):
+        root = Path(root_str)
+        if not root.exists():
+            continue
+        for ws in sorted(root.iterdir()):
+            if not ws.is_dir() or ws.name.startswith("."):
+                continue
+            ws_age = latest_mtime_days(ws, max_depth=2)
+            if ws_age < ws_days:
+                continue
+            log(f"  [IDLE WS] {ws} (idle {ws_age:.0f}d)")
+            for repo in ws.iterdir():
+                if not repo.is_dir() or repo.name.startswith("."):
+                    continue
+                for sub in repo.iterdir():
+                    if not sub.is_dir():
+                        continue
+                    if sub.name in BUILD_ARTIFACT_NAMES:
+                        if dir_size_bytes(sub) >= 10 * 1024 * 1024:
+                            remove_path(sub, dry_run, f"idle workspace artifact ({ws_age:.0f}d)", stats)
+                    elif sub.name == "node_modules" and cfg.get("clean_idle_node_modules", False):
+                        nm_days = float(cfg.get("node_modules_max_age_days", 30))
+                        if ws_age >= nm_days:
+                            remove_path(sub, dry_run, f"idle node_modules ({ws_age:.0f}d)", stats)
+
+    # 3. Old JetBrains / Chrome / Yarn / Codex caches
+    cache_targets = [
+        (HOME / "Library" / "Caches" / "JetBrains", "JetBrains cache"),
+        (HOME / "Library" / "Caches" / "Google" / "Chrome", "Chrome cache"),
+        (HOME / "Library" / "Caches" / "Yarn", "Yarn cache"),
+        (HOME / "Library" / "Caches" / "Codex", "Codex app cache"),
+    ]
+    for base, label in cache_targets:
+        if not base.exists():
+            continue
+        for child in base.iterdir():
+            age = latest_mtime_days(child, max_depth=1)
+            if age >= cache_days and dir_size_bytes(child) >= 50 * 1024 * 1024:
+                remove_path(child, dry_run, f"{label} {age:.0f}d old", stats)
+
+
+def send_alert(free_gb: float, used_pct: float, dry_run: bool) -> None:
+    title = "磁盘空间红线预警 (dev-disk-guard)"
+    body = f"当前可用仅 {free_gb:.1f} GB（已用 {used_pct:.0f}%）。建议终端运行 dev-disk-guard --clean-now 或检查大目录。"
+    if dry_run:
+        log(f"  [DRY-RUN] Would notify: {title} - {body}")
+        return
+    try:
+        script = f'display notification "{body}" with title "{title}" sound name "Glass"'
+        subprocess.run(["osascript", "-e", script], timeout=10, check=False)
+        log(f"  [ALERT SENT] {body}")
+    except Exception as e:
+        log(f"  [ALERT ERR] {e}")
+
+
+def show_status(cfg: dict) -> None:
+    total, used, free, pct = get_disk_stats()
+    print(f"Disk Status: {used:.1f} GB / {total:.1f} GB used ({pct:.1f}%), {free:.1f} GB free")
+    print(f"Thresholds : L2 auto-clean < {cfg['l2_threshold_gb']} GB free | L3 alert < {cfg['l3_alert_gb']} GB free")
+    print(f"Config     : {CONFIG_FILE}")
+    print(f"Log        : {LOG_FILE}")
+    print("\nKey Dev Directories:")
+    watch = [
+        HOME / "Work",
+        HOME / ".codex" / "worktrees",
+        HOME / "Library" / "Caches",
+        HOME / "Library" / "Containers" / "com.docker.docker",
+        HOME / "Library" / "Application Support" / "Claude" / "vm_bundles",
+    ]
+    existing = [p for p in watch if p.exists()]
+    with ThreadPoolExecutor(max_workers=len(existing) or 1) as pool:
+        sizes = list(pool.map(dir_size_bytes, existing))
+    for p, sz in zip(existing, sizes):
+        print(f"  {fmt_size(sz):>9}  {p}")
+    if LOG_FILE.exists():
+        print("\nRecent Log Entries:")
+        lines = LOG_FILE.read_text(encoding="utf-8", errors="ignore").splitlines()
+        for ln in lines[-12:]:
+            print("  " + ln)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="macOS Dev Disk Space Guard")
+    parser.add_argument("--dry-run", action="store_true", help="Preview L1+L2 actions without deleting anything")
+    parser.add_argument("--clean-now", action="store_true", help="Force run L1+L2 cleanup immediately")
+    parser.add_argument("--l1-only", action="store_true", help="Run only L1 daily safe cache cleanup")
+    parser.add_argument("--status", action="store_true", help="Show disk status and recent logs")
+    args = parser.parse_args()
+
+    cfg = load_config()
+    if args.status:
+        show_status(cfg)
+        return 0
+
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    lock_fh = open(LOCK_FILE, "w")
+    try:
+        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        log("Another dev-disk-guard instance is running; exiting.")
+        return 0
+
+    try:
+        state = load_state()
+        total, used, free_before, pct_before = get_disk_stats()
+        stats = {"bytes": 0, "count": 0}
+        now_ts = time.time()
+
+        log(f"Start check | Free: {free_before:.1f} GB / {total:.1f} GB ({pct_before:.1f}% used) | mode={'dry-run' if args.dry_run else ('clean-now' if args.clean_now else 'auto')}")
+
+        if args.dry_run:
+            run_l1(cfg, dry_run=True, stats=stats)
+            run_l2(cfg, dry_run=True, stats=stats)
+            log(f"Dry-run summary: {stats['count']} items, estimated reclaimable {fmt_size(stats['bytes'])}")
+            return 0
+
+        if args.l1_only:
+            run_l1(cfg, dry_run=False, stats=stats)
+            state["last_l1_ts"] = now_ts
+            save_state(state)
+        elif args.clean_now:
+            run_l1(cfg, dry_run=False, stats=stats)
+            run_l2(cfg, dry_run=False, stats=stats)
+            state["last_l1_ts"] = now_ts
+            state["last_l2_ts"] = now_ts
+            save_state(state)
+        else:
+            # Auto watermark mode (LaunchAgent)
+            last_l1 = float(state.get("last_l1_ts", 0))
+            if (now_ts - last_l1) >= cfg["l1_interval_hours"] * 3600:
+                run_l1(cfg, dry_run=False, stats=stats)
+                state["last_l1_ts"] = now_ts
+
+            _, _, free_mid, _ = get_disk_stats()
+            if free_mid < cfg["l2_threshold_gb"]:
+                log(f"Free space {free_mid:.1f} GB < L2 threshold {cfg['l2_threshold_gb']} GB -> triggering L2")
+                run_l2(cfg, dry_run=False, stats=stats)
+                state["last_l2_ts"] = now_ts
+
+            _, _, free_after_l2, pct_after_l2 = get_disk_stats()
+            if free_after_l2 < cfg["l3_alert_gb"]:
+                last_alert = float(state.get("last_alert_ts", 0))
+                if (now_ts - last_alert) >= cfg["alert_cooldown_hours"] * 3600:
+                    send_alert(free_after_l2, pct_after_l2, dry_run=False)
+                    state["last_alert_ts"] = now_ts
+
+            save_state(state)
+
+        _, _, free_after, pct_after = get_disk_stats()
+        log(
+            f"Done | Items: {stats['count']} | Reclaimed: {fmt_size(stats['bytes'])} | "
+            f"Free: {free_before:.1f} GB -> {free_after:.1f} GB ({pct_after:.1f}% used)"
+        )
+        return 0
+    finally:
+        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+        lock_fh.close()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

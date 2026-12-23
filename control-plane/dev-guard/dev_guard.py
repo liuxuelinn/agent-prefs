@@ -14,6 +14,8 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import fcntl
+import hashlib
 import json
 import os
 import re
@@ -951,7 +953,31 @@ def _resolve_node_bin(preferred_version: str = "v16.20.2") -> str | None:
     return None
 
 
+def _active_human_acceptance_task() -> str:
+    meta_file = Path.home() / ".local" / "state" / "pf-backend-local" / "runtime_owner.json"
+    if not meta_file.is_file():
+        return ""
+    try:
+        meta = json.loads(meta_file.read_text(encoding="utf-8"))
+        if meta.get("lease_mode") == "human_acceptance" and float(meta.get("lease_until_epoch") or 0) > time.time():
+            return str(meta.get("task_id") or "").strip()
+    except Exception:
+        pass
+    return ""
+
+
 def cmd_start_frontend(args: argparse.Namespace) -> int:
+    GUARD_DIR.mkdir(parents=True, exist_ok=True)
+    lock_path = GUARD_DIR / "frontend.lock"
+    with lock_path.open("a+", encoding="utf-8") as lock_fh:
+        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+        try:
+            return _cmd_start_frontend_locked(args)
+        finally:
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+
+
+def _cmd_start_frontend_locked(args: argparse.Namespace) -> int:
     target = os.path.realpath(os.path.expanduser(args.dir))
     if not os.path.isdir(target):
         print(json.dumps({"ok": False, "error": f"directory not found: {target}"}, ensure_ascii=False))
@@ -1006,10 +1032,15 @@ def cmd_start_frontend(args: argparse.Namespace) -> int:
         if not s["cwd_exists"] or s["kind"] == "loop":
             kill_pids(s["pids"], dry_run=False)
     heavy = [s for s in services_after if s["cwd_exists"] and s["kind"] == "heavy_frontend"]
+    protected_task = _active_human_acceptance_task()
     allowed_existing = max(0, args.max_heavy - 1)
     if len(heavy) > allowed_existing:
-        heavy.sort(key=lambda s: (0 if s["estab"] == 0 else 1, -s["etime_sec"]))
-        for s in heavy[: len(heavy) - allowed_existing]:
+        evictable = [
+            s for s in heavy
+            if not (protected_task and f"/{protected_task}/" in os.path.realpath(s.get("cwd") or ""))
+        ]
+        evictable.sort(key=lambda s: (0 if s["estab"] == 0 else 1, -s["etime_sec"]))
+        for s in evictable[: max(0, len(heavy) - allowed_existing)]:
             kill_pids(s["pids"], dry_run=False)
             log_event(f"start-frontend:evict root={s['root_pid']} ports={s['ports']} mem_mb={s['mem_mb']}")
 
@@ -1025,7 +1056,8 @@ def cmd_start_frontend(args: argparse.Namespace) -> int:
     if node_bin:
         env["PATH"] = f"{node_bin}:{env.get('PATH', '')}"
 
-    safe_tag = re.sub(r"[^a-zA-Z0-9_-]+", "_", Path(target).name)
+    dir_hash = hashlib.sha1(target.encode("utf-8")).hexdigest()[:8]
+    safe_tag = f"{re.sub(r'[^a-zA-Z0-9_-]+', '_', Path(target).name)}_{dir_hash}"
     log_path = f"/tmp/dev_guard_fe_{safe_tag}_{port or 'auto'}.log"
     stdin_fd: int | None = None
     stdin_target: Any = subprocess.DEVNULL
