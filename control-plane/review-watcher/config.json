@@ -1,0 +1,193 @@
+{
+  "version": 1,
+  "enabled": true,
+  "workspace_dir": "/Users/edy/Work/pf_code/pf_ws2",
+  "workspace_dirs": [
+    "/Users/edy/Work/pf_code/pf_ws2",
+    "/Users/edy/Work/pf_code/pf_ws1"
+  ],
+  "project_id": "4371cffa-5244-4cd9-ba76-642552b4e559",
+  "bbs_dispatcher_state_path": "/Users/edy/.config/bbs-dispatcher/state.json",
+  "reviewer_directory": {
+    "郁晓骏": {
+      "open_dingtalk_id": "DzGd0veMPK9jRl4yM5rXPgeNylOYBxLab",
+      "dingtalk_conversation_id": "cidUTYbyrZUjbbVsw9AoiFrhASw9+ZY/c2hAlhnOE/aBwE="
+    }
+  },
+  "self": {
+    "open_dingtalk_id": "DzGd0veMPK9g4hYLI7cHHiPRef5KiPgnsn3",
+    "user_id": "17098200683879783",
+    "name": "刘学林"
+  },
+  "bins": {
+    "node": "/Users/edy/.nvm/versions/node/v24.14.0/bin/node",
+    "dws": "/Users/edy/.nvm/versions/node/v24.14.0/bin/dws",
+    "agentapi": "/Users/edy/.gemini/antigravity/bin/agentapi",
+    "sg": "/Users/edy/.nvm/versions/node/v24.14.0/bin/sg"
+  },
+  "listen": {
+    "direct_all": true,
+    "at_me": false,
+    "extra_group_ids": []
+  },
+  "filter": {
+    "reviewer_whitelist": [],
+    "ignore_senders": [],
+    "review_keywords": [
+      "审查",
+      "初审",
+      "复审",
+      "review",
+      "CR",
+      "MR",
+      "PR",
+      "需跟进",
+      "有冲突",
+      "建议修改",
+      "建议优化",
+      "边界",
+      "判空",
+      "sql",
+      "索引",
+      "单测",
+      "漏洞",
+      "风险",
+      "LGTM",
+      "已过审",
+      "过审",
+      "复审通过",
+      "审查通过",
+      "可以合",
+      "可以合并",
+      "建议合并",
+      "没问题",
+      "P0",
+      "P1",
+      "P2"
+    ],
+    "pass_keywords": [
+      "已通过",
+      "复审通过",
+      "审查通过",
+      "没问题",
+      "可以合",
+      "可以合并",
+      "建议直接合并",
+      "建议直接合",
+      "建议合并",
+      "建议合入",
+      "LGTM",
+      "lgtm",
+      "过审",
+      "已过审",
+      "OK了",
+      "ok了"
+    ],
+    "reject_pass_if_contains": [
+      "问题",
+      "修改",
+      "修复",
+      "改一下",
+      "还要",
+      "但是",
+      "不过",
+      "漏了",
+      "少了",
+      "建议修改",
+      "建议优化",
+      "建议调整",
+      "建议改",
+      "建议修",
+      "建议加",
+      "建议补",
+      "建议换",
+      "建议删",
+      "建议拆",
+      "建议看下",
+      "P0",
+      "P1",
+      "报错",
+      "风险",
+      "麻烦看下",
+      "需处理"
+    ]
+  },
+  "debounce_ms": 5000,
+  "max_wait_ms": 60000,
+  "max_concurrent": 2,
+  "max_auto_fix_rounds": 3,
+  "heartbeat_ms": 15000,
+  "catchup": {
+    "enabled": true,
+    "wake_jump_threshold_ms": 60000,
+    "max_messages_per_chat": 20
+  },
+  "codeup": {
+    "enabled": true,
+    "sender_names": [
+      "Codeup"
+    ],
+    "sender_open_ids": [
+      "DzGd0veMPK9h3X3fD7veQXMAFBGgGnPSs"
+    ],
+    "merge_target_branches": [
+      "master"
+    ],
+    "ignore_other_notifications": true,
+    "merged_suffix": "（已合并）",
+    "manual_release_repos": [
+      "cg-helper-wxapp",
+      "pf-owner-wxapp",
+      "pf_cashier_tablet"
+    ],
+    "app_repo_map": {
+      "批发-后端": "pf-backend",
+      "批发-后端-celery": "pf-backend",
+      "批发后端": "pf-backend",
+      "批发-后台-前端": "senguo-pf-manage-frontend",
+      "批发电脑后台": "senguo-pf-manage-frontend",
+      "批发后台前端": "senguo-pf-manage-frontend",
+      "批发易前端": "senguo-pf-easy-mobile",
+      "批发易移动端": "senguo-pf-easy-mobile",
+      "批发易移动端前端": "senguo-pf-easy-mobile",
+      "批发收银网页端": "pf-cashier-web",
+      "批发-收银-前端": "pf-cashier-web",
+      "批发收银平板端": "pf_cashier_tablet",
+      "批发-收银平板": "pf_cashier_tablet",
+      "批发微前端": "senguo-pf-micro-front",
+      "采购助手小程序": "cg-helper-wxapp",
+      "采购助手后端": "senguo-cg-backend",
+      "采购-后端": "senguo-cg-backend",
+      "批发老板端小程序": "pf-owner-wxapp",
+      "批发打印服务后端": "senguo-pf-pps-backend",
+      "批发-打印服务": "senguo-pf-pps-backend",
+      "批发超管后端": "senguo-pf-super-backend",
+      "批发超管前端": "senguo-pf-super",
+      "批发统计": "senguo-pifa-statistic",
+      "供应商后端": "senguo-supplier-backend",
+      "埋点后端": "senguo-bury-backend",
+      "产地后端": "producer-backend",
+      "产地-后端": "producer-backend",
+      "产地移动端前端": "pf-mproducer-supplier",
+      "产地后台前端": "pf-producer-supplier",
+      "产地通横版前端": "producer-supplier-app",
+      "产地本地打印": "producer-local-print"
+    }
+  },
+  "post_deploy": {
+    "enabled": true,
+    "mode": "verify_and_prepare",
+    "settle_delay_ms": 60000,
+    "broadcast_script": "/Users/edy/.agents/skills/bbs-online-broadcast/scripts/bbs_online_broadcast.mjs",
+    "prod_test_shops_path": "/Users/edy/.config/agent-prefs/prod_test_shops.json",
+    "auto_mark_done_if_already_online": true
+  },
+  "dispatch": {
+    "auto_mode": "standard",
+    "fallback_create_conversation": true,
+    "fallback_model": "pro",
+    "continue_model": "",
+    "notify_self_on_unmatched_review": true,
+    "unmatched_cooldown_ms": 300000
+  }
+}

@@ -1,0 +1,61 @@
+{
+  "version": 1,
+  "enabled": true,
+  "max_parallel": 12,
+  "max_running_conversations": 3,
+  "slot_mode": "active_wip",
+  "bbs": {
+    "base_url": "https://bbs.senguo.cc",
+    "entry_url": "https://bbs.senguo.cc/feedbackadmin/#/feedbackAdmin/main/myTask",
+    "profile_dir": "/Users/edy/.cache/senguo-login-profiles/bbs",
+    "chrome_bin": "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+    "fallback_cdp_url": "",
+    "shop_types": ["pf", "cms"],
+    "exclude_shop_types": ["producer"],
+    "workflow_statuses": [2],
+    "demand_types": [],
+    "include_tags": [],
+    "exclude_tags": [],
+    "exclude_ids": [],
+    "page_size": 100,
+    "max_pages": 5,
+    "assign_dynamic_type": 19,
+    "priority_labels": {
+      "4": "P0",
+      "3": "P1",
+      "2": "P2",
+      "1": "P3",
+      "0": "无优先级"
+    }
+  },
+  "sort": [
+    { "field": "level", "order": "desc" },
+    { "field": "assigned_at", "order": "desc" },
+    { "field": "id", "order": "desc" }
+  ],
+  "dispatch": {
+    "project_id": "4371cffa-5244-4cd9-ba76-642552b4e559",
+    "workspace_dir": "/Users/edy/Work/pf_code/pf_ws2",
+    "additional_workspace_dirs": ["/Users/edy/Work/pf_code/pf_ws1"],
+    "model": "pro",
+    "tags": ["bbs-auto"],
+    "title_template": "[⚙️ 进行中] BBS-{id} {title}",
+    "prompt_template": "请按本工作空间的默认研发流程（Project Dev Harness）独立推进以下 BBS 任务：\n\n- 工作空间：{workspace_dir}\n- 任务编号：BBS-{id}\n- 任务标题：{title}\n- 业务模块：{shop_type}\n- 优先级：{priority_label}\n- BBS 链接：{url}\n- 指派时间：{assigned_at}\n\n执行约定：\n1. 启动后先在 `{workspace_dir}` 执行 `dev-harness init BBS-{id} --name \"<任务简称>\" --product <产品> --profile <standard|full-ui|hotfix> --workspace {workspace_dir} --actor agent:antigravity`，并用 `--adapter antigravity` 完成 `hooks bind BBS-{id} --adapter antigravity --session <当前conversationId> --workspace {workspace_dir}`；\n2. 授权边界：S1 阶段先正常调研出方案与 `plan_review`；若满足 `senguo-4.x` `policy:auto_gate` 全部低风险硬条件并自动放行后，可启用 `hooks continuation enable BBS-{id} --adapter antigravity --session <当前conversationId> --through-stage S5 --authorization bbs-auto-dispatch --workspace {workspace_dir}` 自主推进至 S5 提交 `--wip` MR；若命中 Schema 变更、高危业务域、>2 仓或存在待确认项，则停在 S1 `awaiting_user_confirmation` 等待人工拍板。"
+  },
+  "wip_detection": {
+    "count_harness_active": true,
+    "harness_terminal_statuses": ["completed", "cancelled", "archived"],
+    "skip_existing_harness_tasks": true,
+    "count_dispatched_conversations": true,
+    "count_all_project_bbs_conversations": true,
+    "verify_master_merge": true,
+    "master_ref": "origin/master",
+    "completed_title_prefixes": ["[✅ 已完成]", "[✅已完成]"]
+  },
+  "alerts": {
+    "enabled": true,
+    "dws_bin": "/Users/edy/.nvm/versions/node/v24.14.0/bin/dws",
+    "self_open_id": "DzGd0veMPK9g4hYLI7cHHiPRef5KiPgnsn3",
+    "auth_cooldown_minutes": 360
+  }
+}

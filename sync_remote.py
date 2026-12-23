@@ -1,11 +1,57 @@
 #!/usr/bin/env python3
-"""Hourly auto-sync script for ~/.config/agent-prefs (mirrors senlin_skills sync)."""
+"""Hourly auto-sync script for ~/.config/agent-prefs (including sanitized control-plane backup)."""
+import re
+import shutil
 import subprocess
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
-REPO_DIR = Path.home() / ".config" / "agent-prefs"
+CONFIG_HOME = Path.home() / ".config"
+REPO_DIR = CONFIG_HOME / "agent-prefs"
+CONTROL_PLANE_DIR = REPO_DIR / "control-plane"
+
+# Strict allowlist of control-plane source & sanitized config files to mirror into Git backup.
+# Runtime state, secrets.env, SQLite DBs, usage logs, daemon PIDs, and lockfiles are NEVER mirrored.
+CONTROL_PLANE_ALLOWLIST = {
+    "bbs-dispatcher": ("config.json", "dispatcher.mjs", "dispatcher.test.mjs"),
+    "review-watcher": ("config.json", "watcher.mjs", "watcher.test.mjs"),
+    "dev-guard": ("dev_guard.py", "pf_micro_proxy.mjs"),
+    "sg-code-review": ("config.json",),
+}
+
+SECRET_GUARD_RE = re.compile(
+    r"(?:sk-[A-Za-z0-9]{20,}|AIza[A-Za-z0-9_-]{20,}|Bearer\s+[A-Za-z0-9._-]{20,}|\"api_key\"\s*:\s*\"[^\"]+\")"
+)
+
+
+def mirror_control_plane():
+    CONTROL_PLANE_DIR.mkdir(parents=True, exist_ok=True)
+    for component, filenames in CONTROL_PLANE_ALLOWLIST.items():
+        src_dir = CONFIG_HOME / component
+        if not src_dir.is_dir():
+            continue
+        dst_dir = CONTROL_PLANE_DIR / component
+        dst_dir.mkdir(parents=True, exist_ok=True)
+        allowed_set = set(filenames)
+        for existing in list(dst_dir.iterdir()):
+            if existing.name not in allowed_set:
+                if existing.is_dir():
+                    shutil.rmtree(existing, ignore_errors=True)
+                else:
+                    existing.unlink()
+        for fname in filenames:
+            src_file = src_dir / fname
+            if not src_file.is_file():
+                continue
+            text = src_file.read_text(encoding="utf-8", errors="replace")
+            if SECRET_GUARD_RE.search(text):
+                print(f"SKIP {src_file}: inline secret pattern detected", file=sys.stderr)
+                continue
+            dst_file = dst_dir / fname
+            old_text = dst_file.read_text(encoding="utf-8", errors="replace") if dst_file.is_file() else None
+            if old_text != text:
+                shutil.copy2(src_file, dst_file)
 
 
 def run_git(*args, check=True):
@@ -19,11 +65,13 @@ def run_git(*args, check=True):
 
 
 def main():
+    mirror_control_plane()
+
     status = run_git("status", "--porcelain").stdout.strip()
     if status:
         run_git("add", "-A")
         ts = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
-        res = run_git("commit", "-m", f"chore(agent-prefs): checkpoint local changes {ts}", check=False)
+        res = run_git("commit", "-m", f"chore(agent-prefs): checkpoint local changes & control-plane {ts}", check=False)
         if res.returncode != 0 and "nothing to commit" not in (res.stdout + res.stderr).lower():
             print(res.stderr or res.stdout, file=sys.stderr)
             return res.returncode
