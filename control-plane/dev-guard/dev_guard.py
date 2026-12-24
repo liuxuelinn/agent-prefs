@@ -45,12 +45,17 @@ from dev_guard_state import (  # noqa: E402
     find_paired_manage_ports_under,
     format_duration,
     get_recorded_proxy_binding,
+    group_matched_dev_services,
+    has_any_registered_pf_backends,
     infer_task_id,
     is_human_acceptance_protected,
     is_protected_process,
     is_tcp_port_listening_fast,
+    is_unsafe_broad_kill_dir,
     kill_pids,
+    kill_process_group_and_subtree,
     load_proxy_backups,
+    parse_cwds_and_ports,
     parse_etime_seconds,
     parse_system_memory_summary,
     parse_top_mem_map,
@@ -60,7 +65,9 @@ from dev_guard_state import (  # noqa: E402
     reconcile_orphaned_proxy_backups,
     record_frontend_human_lease,
     release_frontend_human_lease,
+    render_status_output,
     resolve_node_bin,
+    resolve_paired_manage_service,
     restore_proxy_backups_under,
     rollback_manage_qiankun_binding,
     spawn_micro_proxy_proc,
@@ -72,10 +79,6 @@ LOG_FILE = GUARD_DIR / "guard.log"
 MAX_LOG_BYTES = 1024 * 1024
 DEFAULT_MAX_HEAVY = 3
 AUTO_TEST_IDLE_SEC = 25 * 60
-
-_WRAPPER_CMD_RE = re.compile(
-    r"(?:npm\s+(?:start|run|exec)|(?:^|[\s/])(?:npx|pnpm|yarn|cross-env|react-app-rewired|vue-cli-service|vite)(?:\.[cm]?js)?(?:\s|$)|while\s+true)"
-)
 
 
 def log_event(msg: str) -> None:
@@ -166,39 +169,13 @@ def classify_dev_process(p: dict[str, Any]) -> str | None:
 
 
 def get_cwds_and_ports(pids: list[int]) -> tuple[dict[int, str], dict[int, list[int]], dict[int, int]]:
-    cwds: dict[int, str] = {}
-    listen_ports: dict[int, list[int]] = {}
-    estab_counts: dict[int, int] = {}
     if not pids:
-        return cwds, listen_ports, estab_counts
-
+        return {}, {}, {}
     pid_arg = ",".join(str(x) for x in pids)
-    out_cwd = run_cmd(["lsof", "-a", "-p", pid_arg, "-d", "cwd", "-Fn"])
-    cur_pid = None
-    for line in out_cwd.splitlines():
-        if line.startswith("p"):
-            cur_pid = int(line[1:]) if line[1:].isdigit() else None
-        elif line.startswith("n") and cur_pid is not None:
-            cwds[cur_pid] = line[1:]
-
-    out_net = run_cmd(["lsof", "-nP", "-a", "-p", pid_arg, "-iTCP"])
-    for line in out_net.splitlines()[1:]:
-        parts = line.split()
-        if len(parts) < 9 or not parts[1].isdigit():
-            continue
-        pid = int(parts[1])
-        name_part = " ".join(parts[8:])
-        if "(LISTEN)" in name_part:
-            m = re.search(r":(\d+)\s*\(LISTEN\)", name_part)
-            if m:
-                port = int(m.group(1))
-                listen_ports.setdefault(pid, [])
-                if port not in listen_ports[pid]:
-                    listen_ports[pid].append(port)
-        elif "(ESTABLISHED)" in name_part:
-            estab_counts[pid] = estab_counts.get(pid, 0) + 1
-
-    return cwds, listen_ports, estab_counts
+    return parse_cwds_and_ports(
+        run_cmd(["lsof", "-a", "-p", pid_arg, "-d", "cwd", "-Fn"]),
+        run_cmd(["lsof", "-nP", "-a", "-p", pid_arg, "-iTCP"]),
+    )
 
 
 def is_tcp_port_in_use(port: int) -> bool:
@@ -243,95 +220,25 @@ def collect_dev_services() -> tuple[dict[int, dict[str, Any]], list[dict[str, An
     pids = [m["pid"] for m in matched]
     cwds, listen_ports, estab_counts = get_cwds_and_ports(pids)
     mem_map = get_top_mem_map(pids)
-    matched_pids = set(pids)
-
-    for m in matched:
-        pid = m["pid"]
-        cwd = cwds.get(pid, "")
-        m["cwd"] = cwd
-        m["cwd_exists"] = os.path.isdir(cwd) if cwd else True
-        m["ports"] = sorted(listen_ports.get(pid, []))
-        m["estab"] = estab_counts.get(pid, 0)
-        m["mem_mb"] = mem_map.get(pid, m["rss_mb"])
-
-        root = pid
-        cur = m["ppid"]
-        visited = {pid}
-        while cur and cur not in visited and cur in procs:
-            visited.add(cur)
-            parent = procs[cur]
-            if is_protected_process(parent):
-                break
-            if cur in matched_pids or bool(_WRAPPER_CMD_RE.search(parent["args"])):
-                root = cur
-                cur = parent["ppid"]
-            else:
-                break
-        m["root_pid"] = root
-
-    groups: dict[int, list[dict[str, Any]]] = {}
-    for m in matched:
-        groups.setdefault(m["root_pid"], []).append(m)
-
-    services: list[dict[str, Any]] = []
-    for root_pid, members in groups.items():
-        members_sorted = sorted(members, key=lambda x: (1 if x["ports"] else 0, x["mem_mb"]), reverse=True)
-        primary = members_sorted[0]
-        all_ports = sorted({pt for x in members for pt in x["ports"]})
-        total_estab = sum(x["estab"] for x in members)
-        total_mem_mb = round(sum(x["mem_mb"] for x in members), 1)
-        any_loop = any(x["kind"] == "loop" for x in members)
-        any_heavy = any(x["kind"] == "heavy_frontend" for x in members)
-        any_frontend = any(x["kind"] in ("heavy_frontend", "frontend") for x in members)
-        cwd = primary["cwd"] or next((x["cwd"] for x in members if x["cwd"]), "")
-        cwd_exists = os.path.isdir(cwd) if cwd else True
-        if any_loop:
-            kind = "loop"
-        elif any_heavy:
-            kind = "heavy_frontend"
-        elif any_frontend:
-            kind = "frontend"
-        else:
-            kind = "backend"
-
-        full_args = " ; ".join(dict.fromkeys(x["args"] for x in members_sorted))
-        tree_pids = collect_subtree(root_pid, procs, self_anc)
-        services.append(
-            {
-                "root_pid": root_pid,
-                "primary_pid": primary["pid"],
-                "pids": sorted(tree_pids),
-                "kind": kind,
-                "ports": all_ports,
-                "estab": total_estab,
-                "mem_mb": total_mem_mb,
-                "etime": primary["etime"],
-                "etime_sec": max(x["etime_sec"] for x in members),
-                "cwd": cwd,
-                "cwd_exists": cwd_exists,
-                "task_id": infer_task_id(cwd) or infer_task_id(primary["args"]),
-                "full_args": full_args,
-                "args": primary["args"][:180],
-            }
-        )
-
-    services.sort(key=lambda s: s["mem_mb"], reverse=True)
-    return procs, services
+    return procs, group_matched_dev_services(matched, procs, self_anc, cwds, listen_ports, estab_counts, mem_map)
 
 
-def resolve_paired_manage_service(micro_svc: dict[str, Any], all_services: list[dict[str, Any]]) -> tuple[int, dict[str, Any] | None]:
-    """For a pf_micro_proxy.mjs service, return (manage_port, live_manage_frontend_service_or_None)."""
-    mport = extract_micro_manage_port(micro_svc.get("full_args") or micro_svc.get("args") or "")
-    if not mport:
-        return 0, None
+def _port_owned_by_other_live_frontend(
+    port: int,
+    target_dir: str,
+    all_services: list[dict[str, Any]],
+    descend: bool = False,
+) -> bool:
+    if port <= 0:
+        return False
     for s in all_services:
-        if (
-            s["root_pid"] != micro_svc["root_pid"]
-            and s["kind"] in ("heavy_frontend", "frontend")
-            and mport in s["ports"]
-        ):
-            return mport, s
-    return mport, None
+        if s["kind"] not in ("heavy_frontend", "frontend") or port not in s["ports"]:
+            continue
+        s_real = safe_realpath(s["cwd"])
+        same = (s_real == target_dir or s_real.startswith(target_dir + os.sep)) if descend else (s_real == target_dir or s_real.startswith(target_dir + os.sep))
+        if not same:
+            return True
+    return False
 
 
 def _kill_paired_micro_proxies(
@@ -379,34 +286,7 @@ def cmd_status(args: argparse.Namespace) -> int:
         pb = proxy_backups.get(s_real)
         s["backend_target"] = pb.get("backend_target") if pb else None
 
-    if args.json:
-        sanitized = [{k: v for k, v in s.items() if k != "full_args"} for s in services]
-        print(json.dumps({"system": sys_mem, "services": sanitized}, ensure_ascii=False, indent=2))
-        return 0
-
-    print(
-        f"System: Swap {sys_mem['swap_used_gb']}/{sys_mem['swap_total_gb']} GB ({sys_mem['swap_used_pct']}%) | "
-        f"Memory Free: {sys_mem['memory_free_pct']}%"
-    )
-    if not services:
-        print("No local dev servers detected.")
-        return 0
-
-    print(
-        f"{'ROOT':>6} {'KIND':<14} {'MEM(MB)':>8} {'UPTIME':>7} {'PORTS':<12} "
-        f"{'ESTAB':>5} {'LEASE':<12} {'TASK':<14} {'PROXY/DIR'}"
-    )
-    for s in services:
-        ports_str = ",".join(str(p) for p in s["ports"]) or "-"
-        cwd_tag = "" if s["cwd_exists"] else "[DEAD!] "
-        proxy_tag = f"-> {s['backend_target']} | " if s.get("backend_target") else ""
-        task_str = (s.get("task_id") or "-")[:14]
-        print(
-            f"{s['root_pid']:>6} {s['kind']:<14} {s['mem_mb']:>8.1f} "
-            f"{format_duration(s['etime_sec']):>7} {ports_str:<12} {s['estab']:>5} "
-            f"{s['lease']:<12} {task_str:<14} {cwd_tag}{proxy_tag}{s['cwd']}"
-        )
-    return 0
+    return render_status_output(sys_mem, services, bool(args.json))
 
 
 def cmd_prune(args: argparse.Namespace) -> int:
@@ -421,9 +301,14 @@ def cmd_prune(args: argparse.Namespace) -> int:
         pruned_roots: set[int] = set()
 
         # Pass 1: prune regular services first so Pass 2 sees whether a paired manage-frontend was just pruned
+        has_active_pf_app = (
+            any("app.py" in (x.get("full_args") or "") and x["kind"] == "backend" and x["cwd_exists"] for x in services)
+            or has_any_registered_pf_backends()
+        )
         micro_services: list[dict[str, Any]] = []
         for s in services:
-            if extract_micro_manage_port(s.get("full_args") or "") > 0:
+            full_args = s.get("full_args") or ""
+            if extract_micro_manage_port(full_args) > 0:
                 micro_services.append(s)
                 continue
             s_real = safe_realpath(s["cwd"])
@@ -434,6 +319,8 @@ def cmd_prune(args: argparse.Namespace) -> int:
                 reason = "dead_worktree_cwd"
             elif s["kind"] == "loop":
                 reason = "restart_loop_forbidden"
+            elif "celery_asyn_work_yy" in full_args and not has_active_pf_app:
+                reason = "orphaned_celery_no_active_pf_backend"
             elif not is_protected and s["kind"] in ("heavy_frontend", "frontend"):
                 if s["estab"] == 0:
                     was_human = was_ever_human_acceptance_dir(s_real)
@@ -477,6 +364,7 @@ def cmd_prune(args: argparse.Namespace) -> int:
             elif paired_manage is None or paired_manage["root_pid"] in pruned_roots:
                 reason = f"orphaned_micro_proxy_manage_{mport}_down"
             if reason:
+                pruned_roots.add(s["root_pid"])
                 killed = kill_pids(s["pids"], dry_run=args.dry_run)
                 actions.append(
                     {
@@ -546,45 +434,32 @@ def _enforce_heavy_slot_limit(
     cleaned: list[dict[str, Any]] = []
     remaining: list[dict[str, Any]] = []
 
+    def _evict_service_item(svc: dict[str, Any], reason_tag: str, peer_svcs: list[dict[str, Any]], log_prefix: str) -> None:
+        s_real = safe_realpath(svc["cwd"])
+        killed = kill_pids(svc["pids"], dry_run=dry_run)
+        if not dry_run and s_real and svc["kind"] != "backend":
+            release_frontend_human_lease(s_real, descend=False)
+            restore_proxy_backups_under(s_real, descend=False)
+        cleaned.append(
+            {
+                "reason": reason_tag,
+                "root_pid": svc["root_pid"],
+                "ports": svc["ports"],
+                "mem_mb": svc["mem_mb"],
+                "cwd": svc["cwd"],
+                "pids": killed,
+            }
+        )
+        if svc["ports"]:
+            cleaned.extend(_kill_paired_micro_proxies(set(svc["ports"]), peer_svcs, dry_run=dry_run))
+        if not dry_run:
+            log_event(f"{log_prefix} root={svc['root_pid']} ports={svc['ports']} cwd={svc['cwd']} killed={killed}")
+
+    # Pass A: purge only broken dead-worktree or forbidden loop processes before validating protected slot cap
     for s in services:
-        s_real = safe_realpath(s["cwd"])
-        is_same_keep = bool(keep_dir and s_real and (s_real == keep_dir or s_real.startswith(keep_dir + os.sep)))
-        is_protected = is_human_acceptance_protected(s_real, protected_tasks, protected_dirs)
-
-        reason = None
-        if not s["cwd_exists"]:
-            reason = "dead_worktree_cwd"
-        elif s["kind"] == "loop":
-            reason = "restart_loop_forbidden"
-        elif (
-            not is_same_keep
-            and not is_protected
-            and not was_ever_human_acceptance_dir(s_real)
-            and s["kind"] == "heavy_frontend"
-            and s["estab"] == 0
-            and s["etime_sec"] >= AUTO_TEST_IDLE_SEC
-        ):
-            reason = "idle_auto_test_over_25m"
-
+        reason = "dead_worktree_cwd" if not s["cwd_exists"] else ("restart_loop_forbidden" if s["kind"] == "loop" else None)
         if reason:
-            killed = kill_pids(s["pids"], dry_run=dry_run)
-            if not dry_run and s_real and s["kind"] != "backend":
-                release_frontend_human_lease(s_real, descend=False)
-                restore_proxy_backups_under(s_real, descend=False)
-            cleaned.append(
-                {
-                    "reason": reason,
-                    "root_pid": s["root_pid"],
-                    "ports": s["ports"],
-                    "mem_mb": s["mem_mb"],
-                    "cwd": s["cwd"],
-                    "pids": killed,
-                }
-            )
-            if s["ports"]:
-                cleaned.extend(_kill_paired_micro_proxies(set(s["ports"]), services, dry_run=dry_run))
-            if not dry_run:
-                log_event(f"slot-clean:{reason} root={s['root_pid']} cwd={s['cwd']} killed={killed}")
+            _evict_service_item(s, reason, services, f"slot-clean:{reason}")
         else:
             remaining.append(s)
 
@@ -605,7 +480,7 @@ def _enforce_heavy_slot_limit(
 
     # Always reserve 1 heavy slot for keep_dir / incoming heavy frontend (never allow eff_max_heavy + 1)
     allowed_other = max(0, eff_max_heavy - 1)
-    # Fail fast BEFORE evicting any unprotected frontend if protected slots already fill/exceed cap!
+    # Fail fast BEFORE killing any live auto_test frontend if protected slots already fill/exceed cap!
     if len(protected_heavy) > allowed_other and not force:
         err_payload = {
             "ok": False,
@@ -621,6 +496,7 @@ def _enforce_heavy_slot_limit(
                 }
                 for p in protected_heavy
             ],
+            "cleaned": cleaned,
             "system": sys_mem,
             "hint": (
                 f"当前已有 {len(protected_heavy)} 个正在人工验收的重型前端受保护运行（槽位上限 {eff_max_heavy}），"
@@ -629,30 +505,28 @@ def _enforce_heavy_slot_limit(
         }
         return False, eff_max_heavy, cleaned, err_payload
 
+    # Pass B: request is permitted -> reclaim idle auto_test heavy frontends first
+    still_evictable: list[dict[str, Any]] = []
+    evicted_idle_roots: set[int] = set()
+    for s in evictable:
+        s_real = safe_realpath(s["cwd"])
+        if not was_ever_human_acceptance_dir(s_real) and s["estab"] == 0 and s["etime_sec"] >= AUTO_TEST_IDLE_SEC:
+            _evict_service_item(s, "idle_auto_test_over_25m", remaining, "slot-clean:idle_auto_test_over_25m")
+            evicted_idle_roots.add(s["root_pid"])
+        else:
+            still_evictable.append(s)
+    if evicted_idle_roots:
+        other_heavy = [s for s in other_heavy if s["root_pid"] not in evicted_idle_roots]
+    evictable = still_evictable
+
     if len(other_heavy) > allowed_other:
         needed = len(other_heavy) - allowed_other
         evictable.sort(key=lambda s: (0 if s["estab"] == 0 else 1, -s["etime_sec"]))
-        to_evict = evictable[:needed]
+        protected_heavy.sort(key=lambda s: (0 if s["estab"] == 0 else 1, -s["etime_sec"]))
+        # Unprotected slots evicted first; when force=True and protected exceeds cap, evict oldest/idle protected slot to preserve hard cap
+        to_evict = (evictable + protected_heavy)[:needed]
         for s in to_evict:
-            s_real = safe_realpath(s["cwd"])
-            killed = kill_pids(s["pids"], dry_run=dry_run)
-            if not dry_run and s_real:
-                release_frontend_human_lease(s_real, descend=False)
-                restore_proxy_backups_under(s_real, descend=False)
-            cleaned.append(
-                {
-                    "reason": f"heavy_slot_limit_{eff_max_heavy}",
-                    "root_pid": s["root_pid"],
-                    "ports": s["ports"],
-                    "mem_mb": s["mem_mb"],
-                    "cwd": s["cwd"],
-                    "pids": killed,
-                }
-            )
-            if s["ports"]:
-                cleaned.extend(_kill_paired_micro_proxies(set(s["ports"]), remaining, dry_run=dry_run))
-            if not dry_run:
-                log_event(f"ensure-slot:evict root={s['root_pid']} ports={s['ports']} cwd={s['cwd']} killed={killed}")
+            _evict_service_item(s, f"heavy_slot_limit_{eff_max_heavy}", remaining, "ensure-slot:evict")
 
     return True, eff_max_heavy, cleaned, None
 
@@ -692,8 +566,8 @@ def cmd_ensure_slot(args: argparse.Namespace) -> int:
 def cmd_kill_dir(args: argparse.Namespace) -> int:
     abs_input = os.path.abspath(os.path.expanduser(args.dir))
     target = os.path.realpath(abs_input) if os.path.exists(abs_input) else abs_input
-    home_real = os.path.realpath(str(Path.home()))
-    if target in ("", "/", home_real) or (not getattr(args, "force", False) and (Path(target) / ".worktrees").is_dir()):
+    force = bool(getattr(args, "force", False))
+    if target in ("", "/", os.path.realpath(str(Path.home()))) or (not force and is_unsafe_broad_kill_dir(target)):
         print(json.dumps({"ok": False, "error": f"refusing unsafe broad kill-dir target: {target}"}, ensure_ascii=False))
         return 1
 
@@ -707,22 +581,55 @@ def cmd_kill_dir(args: argparse.Namespace) -> int:
 
     with ExclusiveFileLock(FRONTEND_LOCK_FILE):
         procs, services = collect_dev_services()
+        if not force and is_unsafe_broad_kill_dir(target, [safe_realpath(s["cwd"]) for s in services if s.get("cwd")]):
+            print(json.dumps({"ok": False, "error": f"refusing unsafe broad kill-dir target: {target}"}, ensure_ascii=False))
+            return 1
         self_anc = get_self_ancestry(procs)
 
         roots_to_kill: set[int] = set()
-        killed_ports: set[int] = find_paired_manage_ports_under(target)
+        killed_ports: set[int] = {
+            pt
+            for pt in find_paired_manage_ports_under(target)
+            if not _port_owned_by_other_live_frontend(pt, target, services, descend=True)
+        }
+        svc_pids: set[int] = set()
 
         for s in services:
+            svc_pids.update(s["pids"])
             full_args = s.get("full_args") or s.get("args") or ""
             if "celery_asyn_work_yy" in full_args and os.path.isdir(target):
                 continue
             s_real = safe_realpath(s["cwd"])
             in_cwd = bool(s_real and (s_real == target or s_real.startswith(target + os.sep)))
-            in_args = (not s_real) and any(pat.search(full_args) for pat in boundary_patterns)
+            in_args = any(pat.search(full_args) for pat in boundary_patterns)
             if in_cwd or in_args:
                 roots_to_kill.add(s["root_pid"])
                 for pt in s["ports"]:
                     killed_ports.add(pt)
+
+        # Also catch unrecognized custom TCP listening servers (e.g. node custom_server.js) bound under target
+        raw_listen = run_cmd(["lsof", "-nP", "-iTCP", "-sTCP:LISTEN"])
+        extra_listen_ports: dict[int, list[int]] = {}
+        for ln in raw_listen.splitlines()[1:]:
+            cols = ln.split()
+            if len(cols) < 9 or not cols[1].isdigit():
+                continue
+            lpid = int(cols[1])
+            if lpid in self_anc or lpid in svc_pids or lpid not in procs or is_protected_process(procs[lpid]):
+                continue
+            m_pt = re.search(r":(\d+)\s*\(LISTEN\)", " ".join(cols[8:]))
+            if m_pt:
+                extra_listen_ports.setdefault(lpid, []).append(int(m_pt.group(1)))
+        if extra_listen_ports:
+            extra_cwds, _, _ = get_cwds_and_ports(sorted(extra_listen_ports))
+            for lpid, lports in extra_listen_ports.items():
+                lcwd = safe_realpath(extra_cwds.get(lpid, ""))
+                largs = procs[lpid].get("args", "")
+                if (lcwd and (lcwd == target or lcwd.startswith(target + os.sep))) or any(
+                    pat.search(largs) for pat in boundary_patterns
+                ):
+                    roots_to_kill.add(lpid)
+                    killed_ports.update(lports)
 
         if killed_ports:
             for s in services:
@@ -821,6 +728,10 @@ def cmd_stop(args: argparse.Namespace) -> int:
                 if not args.dry_run and s_real and s["kind"] != "backend" and s_real != safe_realpath(str(GUARD_DIR)):
                     release_frontend_human_lease(s_real, descend=False)
                     restored = restore_proxy_backups_under(s_real, descend=False)
+                elif not args.dry_run and extract_micro_manage_port(s.get("full_args") or "") > 0:
+                    _, paired_mng = resolve_paired_manage_service(s, services)
+                    if paired_mng and paired_mng["root_pid"] not in matched_roots and paired_mng.get("cwd"):
+                        rollback_manage_qiankun_binding(safe_realpath(paired_mng["cwd"]), "", manage_still_running=True)
                 stopped.append(
                     {
                         "root_pid": s["root_pid"],
@@ -905,6 +816,7 @@ def _reload_manage_frontend_if_qiankun_changed(
         force_port=False,
         lease_mode=lease_mode,
         lease_minutes=120,
+        _skip_micro_repair=True,
     )
     import contextlib
     from io import StringIO
@@ -933,15 +845,72 @@ def _cmd_start_pf_micro_proxy_locked(args: argparse.Namespace) -> int:
         print(json.dumps({"ok": False, "error": f"proxy script not found: {proxy_script}"}, ensure_ascii=False))
         return 1
 
-    inherited_backend = (
-        str((get_recorded_proxy_binding(os.path.realpath(os.path.expanduser(args.manage_dir))) or {}).get("backend_target") or "")
-        if args.manage_dir
-        else ""
-    )
+    real_manage_dir = os.path.realpath(os.path.expanduser(args.manage_dir)) if args.manage_dir else ""
+    recorded_manage = get_recorded_proxy_binding(real_manage_dir) if real_manage_dir else None
+    inherited_backend = str((recorded_manage or {}).get("backend_target") or "")
     backend_url = (f"http://127.0.0.1:{args.backend_port}" if args.backend_port else (args.backend or inherited_backend)) or "http://127.0.0.1:8897"
-    prev_qiankun = read_effective_qiankun_url(args.manage_dir) if args.manage_dir else ""
-    eff_manage_port = args.manage_port
+    prev_qiankun = read_effective_qiankun_url(real_manage_dir) if real_manage_dir else ""
     _, services = collect_dev_services()
+    protected_tasks, protected_dirs = active_human_acceptance_targets()
+
+    if args.manage_port and args.manage_port > 0:
+        eff_manage_port = args.manage_port
+    elif real_manage_dir:
+        live_mng = next(
+            (
+                s
+                for s in services
+                if s["cwd_exists"]
+                and s["kind"] in ("heavy_frontend", "frontend")
+                and s["ports"]
+                and (safe_realpath(s["cwd"]) == real_manage_dir or safe_realpath(s["cwd"]).startswith(real_manage_dir + os.sep))
+            ),
+            None,
+        )
+        eff_manage_port = (live_mng["ports"][0] if live_mng else int((recorded_manage or {}).get("port") or 0)) or 8095
+    else:
+        eff_manage_port = 8095
+
+    if real_manage_dir:
+        foreign_mng = next(
+            (
+                s
+                for s in services
+                if s["kind"] in ("heavy_frontend", "frontend")
+                and eff_manage_port in s["ports"]
+                and safe_realpath(s["cwd"]) != real_manage_dir
+                and not safe_realpath(s["cwd"]).startswith(real_manage_dir + os.sep)
+            ),
+            None,
+        )
+        if foreign_mng is not None:
+            print(
+                json.dumps(
+                    {
+                        "ok": False,
+                        "action": "start-pf-micro-proxy",
+                        "error": "MANAGE_PORT_OWNED_BY_OTHER_DIR",
+                        "manage_port": eff_manage_port,
+                        "manage_dir": real_manage_dir,
+                        "owner_dir": foreign_mng["cwd"],
+                        "hint": f"端口 :{eff_manage_port} 当前归属其他前端目录 {foreign_mng['cwd']}；请省略 --manage-port 自动识别或先启动 {real_manage_dir}。",
+                    },
+                    ensure_ascii=False,
+                    indent=2,
+                )
+            )
+            return 3
+
+    def _blocked_by_other_human_manage(micro_svc: dict[str, Any]) -> dict[str, Any] | None:
+        if getattr(args, "force", False):
+            return None
+        _, pm = resolve_paired_manage_service(micro_svc, services)
+        if not pm:
+            return None
+        pm_real = safe_realpath(pm["cwd"])
+        if real_manage_dir and (pm_real == real_manage_dir or pm_real.startswith(real_manage_dir + os.sep)):
+            return None
+        return pm if is_human_acceptance_protected(pm_real, protected_tasks, protected_dirs) else None
 
     same_manage = [
         s for s in services if extract_micro_manage_port(s.get("full_args") or "") == eff_manage_port
@@ -959,7 +928,7 @@ def _cmd_start_pf_micro_proxy_locked(args: argparse.Namespace) -> int:
                     attempted, reload_ok, actual_mport = _reload_manage_frontend_if_qiankun_changed(
                         args.manage_dir, eff_manage_port, qiankun_url, prev_qiankun
                     )
-                    if attempted and not reload_ok and actual_mport > 0:
+                    if attempted and not reload_ok and actual_mport > 0 and _blocked_by_other_human_manage(svc) is None:
                         # manage-frontend restarted cleanly onto shifted actual_mport -> re-pair micro-proxy on cur_port!
                         kill_pids(svc["pids"], dry_run=False)
                         time.sleep(0.3)
@@ -1003,6 +972,24 @@ def _cmd_start_pf_micro_proxy_locked(args: argparse.Namespace) -> int:
                 print(json.dumps(res, ensure_ascii=False, indent=2))
                 return 0
 
+    for svc in same_manage:
+        pm_prot = _blocked_by_other_human_manage(svc)
+        if pm_prot is not None:
+            print(
+                json.dumps(
+                    {
+                        "ok": False,
+                        "action": "start-pf-micro-proxy",
+                        "error": "PROTECTED_BY_HUMAN_ACCEPTANCE",
+                        "manage_port": eff_manage_port,
+                        "owner_dir": pm_prot["cwd"],
+                        "hint": f"配对在 :{eff_manage_port} 上的微前端代理正处于人工验收保护中；请传自己的 --manage-dir 或显式加 --force。",
+                    },
+                    ensure_ascii=False,
+                    indent=2,
+                )
+            )
+            return 3
     for svc in same_manage:
         kill_pids(svc["pids"], dry_run=False)
         log_event(f"start-pf-micro-proxy:restart-stop root={svc['root_pid']} manage_port={eff_manage_port}")
@@ -1158,7 +1145,11 @@ def _cmd_start_frontend_locked(args: argparse.Namespace) -> int:
             return 0
 
     # Step 2a: validate --force-port against human_acceptance leases BEFORE evicting any heavy slot or stopping existing service
-    prev_port = existing[0]["ports"][0] if (existing and existing[0]["ports"]) else 0
+    live_prev_port = existing[0]["ports"][0] if (existing and existing[0]["ports"]) else 0
+    rec_prev_port = int((recorded_binding or {}).get("port") or 0)
+    if rec_prev_port and _port_owned_by_other_live_frontend(rec_prev_port, target, services):
+        rec_prev_port = 0
+    prev_port = live_prev_port or rec_prev_port
     preferred_port = args.port or prev_port or default_preferred_port(target, framework)
     if preferred_port > 0 and args.force_port and is_tcp_port_in_use(preferred_port) and not args.force:
         _, cur_svcs = collect_dev_services()
@@ -1324,42 +1315,55 @@ def _cmd_start_frontend_locked(args: argparse.Namespace) -> int:
         elif raw_lease_arg == "auto_test" and args.force:
             release_frontend_human_lease(target, descend=False)
         _, final_svcs = collect_dev_services()
-        if prev_port and detected_port and prev_port != detected_port:
-            old_micros = [s for s in final_svcs if extract_micro_manage_port(s.get("full_args") or "") == prev_port]
-            if old_micros and (GUARD_DIR / "pf_micro_proxy.mjs").is_file():
+        if repo_kind == "senguo-pf-manage-frontend" and not getattr(args, "_skip_micro_repair", False):
+            lookup_mports = {
+                p
+                for p in (live_prev_port, detected_port)
+                if p and not _port_owned_by_other_live_frontend(p, target, final_svcs)
+            }
+            old_micros = [s for s in final_svcs if extract_micro_manage_port(s.get("full_args") or "") in lookup_mports]
+            if old_micros and detected_port and (GUARD_DIR / "pf_micro_proxy.mjs").is_file():
                 old_m = old_micros[0]
-                m_proxy_port = old_m["ports"][0] if old_m["ports"] else 3031
-                m_backend = extract_micro_backend_url(old_m.get("full_args") or "") or (proxy_info.get("backend_target") or "http://127.0.0.1:8897")
-                kill_pids(old_m["pids"], dry_run=False)
-                time.sleep(0.3)
-                mp_proc, mp_ok, _, _ = spawn_micro_proxy_proc(
-                    GUARD_DIR / "pf_micro_proxy.mjs",
-                    m_proxy_port,
-                    detected_port,
-                    "pfzone.senguo.me",
-                    "https://pftest.senguo.me",
-                    m_backend,
-                    10,
-                )
-                if not mp_ok:
-                    kill_pids([mp_proc.pid], dry_run=False)
-                    log_event(f"start-frontend:micro-proxy-repair-failed pid={mp_proc.pid} port={m_proxy_port}")
-                _, final_svcs = collect_dev_services()
+                old_mport = extract_micro_manage_port(old_m.get("full_args") or "")
+                old_backend = extract_micro_backend_url(old_m.get("full_args") or "")
+                m_backend = proxy_info.get("backend_target") or old_backend or "http://127.0.0.1:8897"
+                if old_mport != detected_port or old_backend != m_backend:
+                    m_proxy_port = old_m["ports"][0] if old_m["ports"] else 3031
+                    kill_pids(old_m["pids"], dry_run=False)
+                    time.sleep(0.3)
+                    mp_proc, mp_ok, _, _ = spawn_micro_proxy_proc(
+                        GUARD_DIR / "pf_micro_proxy.mjs",
+                        m_proxy_port,
+                        detected_port,
+                        "pfzone.senguo.me",
+                        "https://pftest.senguo.me",
+                        m_backend,
+                        10,
+                    )
+                    if not mp_ok:
+                        kill_pids([mp_proc.pid], dry_run=False)
+                        log_event(f"start-frontend:micro-proxy-repair-failed pid={mp_proc.pid} port={m_proxy_port}")
+                    _, final_svcs = collect_dev_services()
         mem_mb = next(
             (s["mem_mb"] for s in final_svcs if proc.pid in s["pids"] or (detected_port and detected_port in s["ports"])),
             0.0,
         )
     else:
         procs_now = list_all_processes()
-        kill_pids(sorted(collect_subtree(proc.pid, procs_now, get_self_ancestry(procs_now))), dry_run=False)
+        kill_process_group_and_subtree(
+            proc.pid,
+            sorted(collect_subtree(proc.pid, procs_now, get_self_ancestry(procs_now))),
+            dry_run=False,
+        )
         downgraded_human = bool(raw_lease_arg == "auto_test" and args.force)
         if downgraded_human:
             release_frontend_human_lease(target, descend=False)
-        if recorded_binding is None or downgraded_human:
+        if recorded_binding is None or downgraded_human or eff_lease_mode != "human_acceptance":
             restore_proxy_backups_under(target, descend=False)
-            if prev_port:
+            if live_prev_port:
                 _, cur_svcs = collect_dev_services()
-                _kill_paired_micro_proxies({prev_port}, cur_svcs, dry_run=False)
+                if not _port_owned_by_other_live_frontend(live_prev_port, target, cur_svcs):
+                    _kill_paired_micro_proxies({live_prev_port}, cur_svcs, dry_run=False)
         mem_mb = 0.0
 
     log_event(
@@ -1438,7 +1442,7 @@ def main() -> int:
         help="Start or reuse lightweight origin-rewriting proxy for unchanged senguo-pf-micro-front",
     )
     p_mp.add_argument("--port", type=int, default=3031, help="Preferred micro-front proxy port")
-    p_mp.add_argument("--manage-port", type=int, default=8095, help="Local senguo-pf-manage-frontend port")
+    p_mp.add_argument("--manage-port", type=int, default=0, help="Local senguo-pf-manage-frontend port (auto-inferred from --manage-dir or 8095)")
     p_mp.add_argument("--manage-dir", default="", help="Optional senguo-pf-manage-frontend worktree dir to write VUE_APP_QIANKUNURL")
     p_mp.add_argument("--host", default="pfzone.senguo.me", help="Local dev host (default pfzone.senguo.me)")
     p_mp.add_argument("--upstream", default="https://pftest.senguo.me", help="Upstream micro-front origin")
@@ -1446,6 +1450,7 @@ def main() -> int:
     p_mp.add_argument("--backend", default="", help="Local pf-backend fallback URL (inherits manage-dir proxy target or :8897)")
     p_mp.add_argument("--timeout", type=int, default=15, help="Startup verification timeout in seconds")
     p_mp.add_argument("--restart", action="store_true", help="Force restart proxy even if already healthy")
+    p_mp.add_argument("--force", action="store_true", help="Override active human_acceptance protection on paired manage port")
 
     p_kd = sub.add_parser("kill-dir", help="Kill dev processes bound to a directory and restore temporary proxy configs")
     p_kd.add_argument("--dir", required=True)
