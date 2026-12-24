@@ -644,8 +644,9 @@ def cmd_stop(args: argparse.Namespace) -> int:
         stopped_ports: set[int] = set()
         for s in services:
             full_args = s.get("full_args") or s.get("args") or ""
+            match_args = full_args if "node_modules" in (args.match or "") else re.sub(r"\S+/node_modules/\S+", "", full_args)
             hit = bool(args.port and args.port in s["ports"]) or bool(
-                args.match and (args.match in s["cwd"] or args.match in full_args)
+                args.match and (args.match in s["cwd"] or args.match in match_args)
             )
             if hit:
                 matched_roots.add(s["root_pid"])
@@ -892,6 +893,7 @@ def _cmd_start_pf_micro_proxy_locked(args: argparse.Namespace) -> int:
             if check.get("ok"):
                 qiankun_url = f"http://{args.host}:{cur_port}/cashierdesk/flow.html"
                 manage_restarted = False
+                eff_pid = svc["root_pid"]
                 if args.manage_dir:
                     pre_mp_snap = snapshot_current_proxy_state(real_manage_dir)
                     apply_frontend_proxy_binding(args.manage_dir, eff_manage_port, qiankun_url=qiankun_url)
@@ -907,6 +909,7 @@ def _cmd_start_pf_micro_proxy_locked(args: argparse.Namespace) -> int:
                         )
                         if re_ok:
                             eff_manage_port = actual_mport
+                            eff_pid = proc_re.pid
                             reload_ok = True
                         else:
                             kill_pids([proc_re.pid], dry_run=False)
@@ -929,7 +932,7 @@ def _cmd_start_pf_micro_proxy_locked(args: argparse.Namespace) -> int:
                         )
                         return 1
                 res = {
-                    "ok": True, "action": "start-pf-micro-proxy", "status": "reused", "pid": svc["root_pid"],
+                    "ok": True, "action": "start-pf-micro-proxy", "status": "reused", "pid": eff_pid,
                     "port": cur_port, "manage_port": eff_manage_port, "backend": backend_url, "qiankun_url": qiankun_url,
                     "manage_restarted": manage_restarted, "mem_mb": svc["mem_mb"], "rewrite_verified": True, **check,
                 }
@@ -961,7 +964,10 @@ def _cmd_start_pf_micro_proxy_locked(args: argparse.Namespace) -> int:
         time.sleep(0.4)
 
     try:
-        target_port = allocate_free_port(args.port)
+        mp_skip = set(range(8897, 8905))
+        if not getattr(args, "force", False):
+            mp_skip.update(reserved_human_frontend_ports(real_manage_dir))
+        target_port = allocate_free_port(args.port, reserved_skip=mp_skip)
     except RuntimeError as exc:
         print(json.dumps({"ok": False, "action": "start-pf-micro-proxy", "error": str(exc)}, ensure_ascii=False))
         return 1
@@ -1007,11 +1013,11 @@ def _cmd_start_pf_micro_proxy_locked(args: argparse.Namespace) -> int:
         f"manage_port={eff_manage_port} backend={backend_url} manage_restarted={manage_restarted}"
     )
     res = {
+        **last_check,
         "ok": ok, "action": "start-pf-micro-proxy", "status": "started" if ok else "failed", "pid": proc.pid,
         "port": target_port, "requested_port": args.port, "port_shifted": target_port != args.port,
         "manage_port": eff_manage_port, "backend": backend_url, "qiankun_url": qiankun_url,
         "manage_restarted": manage_restarted, "mem_mb": mem_mb, "log_file": log_path, "rewrite_verified": ok,
-        **last_check,
     }
     if reload_err:
         res["error"] = reload_err
