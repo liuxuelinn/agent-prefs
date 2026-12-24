@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 
 import { existsSync, readdirSync, realpathSync } from "node:fs";
-import { access, chmod, mkdir, open, readFile, readdir, readlink, rename, stat, unlink, writeFile } from "node:fs/promises";
+import { access, chmod, mkdir, open, readFile, readdir, readlink, rename, rm, stat, unlink, writeFile } from "node:fs/promises";
 import { createServer } from "node:net";
 import { spawn, execFile } from "node:child_process";
 import { promisify } from "node:util";
@@ -1119,6 +1119,8 @@ export async function fetchBbsViaSgCli(config, { execFn = null } = {}) {
   }
 }
 
+const BBS_RELOGIN_CMD = "bbs-login";
+
 async function fetchBbsTasks(config, opts = {}) {
   if (opts.inputJson) {
     const data = JSON.parse(await readFile(opts.inputJson, "utf-8"));
@@ -1157,7 +1159,7 @@ async function fetchBbsTasks(config, opts = {}) {
               status: "bbs_profile_locked",
               reason: `BBS profile is currently in use by Chrome PID ${lockPid}`,
               profile_dir: profileDir,
-              hint: `请先关闭占用独立 BBS Profile 的 Chrome 窗口（PID ${lockPid}），或执行 sg bbs auth login 使用统一 CLI 登录态。`,
+              hint: `请先关闭占用独立 BBS Profile 的 Chrome 窗口（PID ${lockPid}），或直接重置并重登统一 CLI 登录态：\n${BBS_RELOGIN_CMD}`,
             };
           } catch {}
         }
@@ -1187,7 +1189,7 @@ async function fetchBbsTasks(config, opts = {}) {
             status: "bbs_login_required",
             reason: res?.reason || "session_expired",
             profile_dir: profileDir,
-            hint: "BBS 登录态已过期，请执行 `sg bbs auth login`（推荐，全流程共用）或 `node ~/.agents/skills/environment-login/scripts/bbs_session.mjs --open-login`。",
+            hint: `BBS 登录态已过期，请直接复制执行以下命令重置缓存并扫码登录（避开 9222 冲突与旧 Cookie 残留）：\n${BBS_RELOGIN_CMD}`,
           };
         }
         return null;
@@ -1225,7 +1227,7 @@ async function fetchBbsTasks(config, opts = {}) {
     status: "bbs_login_required",
     reason: "profile_not_initialized",
     profile_dir: profileDir,
-    hint: "首次使用请先初始化独立 BBS 登录态: node ~/.agents/skills/environment-login/scripts/bbs_session.mjs --open-login",
+    hint: `首次使用请先执行以下命令扫码登录 BBS：\n${BBS_RELOGIN_CMD}`,
   };
 }
 
@@ -1286,7 +1288,7 @@ export async function maybeSendAuthAlert({ bbsRes, config, statePath = DEFAULT_S
       `⚠️ [BBS自动派发告警] ${status === "bbs_profile_locked" ? "独立 BBS Profile 被占用" : "BBS 登录态已过期"}`,
       `- 状态：${status}`,
       ...(bbsRes?.reason ? [`- 原因：${String(bbsRes.reason).slice(0, 200)}`] : []),
-      `- 恢复方式：执行 \`sg bbs auth login\`（推荐，全流程共用）或关闭占用窗口后重试。`,
+      `- 恢复方式（直接复制执行，已避开 9222 端口冲突与旧 Cookie 残留）：\n  \`${BBS_RELOGIN_CMD}\``,
     ].join("\n");
     const dwsArgs = [
       "chat",
@@ -1538,6 +1540,64 @@ async function cmdIgnore(args) {
   });
 }
 
+async function cmdLogin(args) {
+  const config = await loadConfig(args.configPath);
+  const sgBin = config?.bbs?.sg_bin || SG_DEFAULT_BIN;
+  const bin = (await exists(sgBin)) ? sgBin : "sg";
+  const extraPaths = [dirname(sgBin), "/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"];
+  const env = {
+    ...process.env,
+    PATH: [...new Set([...extraPaths, ...(process.env.PATH || "").split(":")])].filter(Boolean).join(":"),
+  };
+
+  const bbsCliDir = join(homedir(), ".senguo-cli", "bbs");
+  const profileDir = join(bbsCliDir, "chrome-profile");
+  const cookiesPath = join(bbsCliDir, "cookies.json");
+
+  const killStaleCliChrome = async () => {
+    try {
+      await execFileAsync("pkill", ["-f", "senguo-cli/bbs/chrome-profile"]);
+      await sleep(300);
+    } catch {}
+  };
+
+  await killStaleCliChrome();
+  await rm(profileDir, { recursive: true, force: true });
+  await rm(cookiesPath, { force: true });
+
+  const port = await findFreePort();
+  const cdpUrl = `http://127.0.0.1:${port}`;
+  process.stderr.write(`[bbs-login] 已清理旧缓存，正在使用空闲端口 ${port} 打开 BBS 扫码登录窗口...\n`);
+
+  const exitCode = await new Promise((resolveExit, rejectExit) => {
+    const child = spawn(bin, ["bbs", "auth", "login", "--cdp", cdpUrl, "--headed"], {
+      env,
+      stdio: "inherit",
+    });
+    child.on("error", rejectExit);
+    child.on("close", (code) => resolveExit(code ?? 1));
+  });
+  if (exitCode !== 0) {
+    throw new Error(`sg bbs auth login 退出异常 (code=${exitCode})`);
+  }
+
+  let whoami = null;
+  try {
+    const { stdout } = await execFileAsync(bin, ["bbs", "auth", "whoami", "--json"], { env, timeout: 15000 });
+    whoami = JSON.parse(String(stdout || "{}").trim());
+  } catch (err) {
+    throw new Error(`登录态校验失败 (sg bbs auth whoami): ${err?.stderr || err?.message || String(err)}`);
+  } finally {
+    await killStaleCliChrome();
+  }
+
+  return {
+    ok: true,
+    cdp_port: port,
+    whoami,
+  };
+}
+
 async function main() {
   const args = parseCliArgs(process.argv.slice(2));
   if (args.help) {
@@ -1548,6 +1608,7 @@ async function main() {
         "Usage:",
         "  dispatcher.mjs run [--dry-run] [--limit N] [--config <path>] [--cdp-url <url>] [--input-json <file>]",
         "  dispatcher.mjs status [--config <path>]",
+        "  dispatcher.mjs login [--config <path>]",
         "  dispatcher.mjs reset --id <bbs_id> [--state <path>]",
         "  dispatcher.mjs ignore --id <bbs_id> [--reason <text>] [--state <path>]",
         "",
@@ -1559,6 +1620,7 @@ async function main() {
   let result;
   if (args.cmd === "run") result = await cmdRun(args);
   else if (args.cmd === "status") result = await cmdStatus(args);
+  else if (args.cmd === "login") result = await cmdLogin(args);
   else if (args.cmd === "reset") result = await cmdReset(args);
   else if (args.cmd === "ignore") result = await cmdIgnore(args);
   else throw new Error(`Unknown command: ${args.cmd}`);
