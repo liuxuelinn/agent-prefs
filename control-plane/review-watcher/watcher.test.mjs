@@ -11,6 +11,7 @@ import {
   classifyMessage,
   BurstAggregator,
   pickTargetConversation,
+  hashAntigravitySession,
   evaluateDispatchGuard,
   parseBackoffDelay,
   defaultState,
@@ -391,6 +392,139 @@ test("pickTargetConversation prefers exact tag over title, skips archived, and f
   assert.equal(fallback.conversation.id, "conv_from_state");
   assert.equal(fallback.source, "bbs_dispatcher_state");
   assert.equal(fallback.needs_verify, true);
+});
+
+test("pickTargetConversation excludes forked conversations that inherited immutable bbs:<num> tag & summary", () => {
+  const convOrig = {
+    id: "c3df3796-orig",
+    metadata: { tags: ["bbs-auto", "bbs:58805"] },
+    annotations: { archived: false, title: "[🚀 待发版] BBS-58805 开票页面显示供货商信息", tags: ["bbs:58805"] },
+    state: {
+      summary: "请按本工作空间的默认研发流程（Project Dev Harness）独立推进以下 BBS 任务：\n- 任务编号：BBS-58805",
+      updateTime: "2026-12-24T07:02:40Z",
+    },
+  };
+  const convForkUnrelated = {
+    id: "9574e83c-fork",
+    metadata: { tags: ["bbs-auto", "bbs:58805"] },
+    annotations: { archived: false, title: "[🚀 待发版] 本地并发服务与内存守护全局升级评审" },
+    state: {
+      summary: "请按本工作空间的默认研发流程（Project Dev Harness）独立推进以下 BBS 任务：\n- 任务编号：BBS-58805",
+      updateTime: "2026-12-24T07:24:15Z",
+    },
+  };
+  const convForkOtherBbs = {
+    id: "fork-other-bbs",
+    metadata: { tags: ["bbs-auto", "bbs:58805"] },
+    annotations: { archived: false, title: "[⚙️ 进行中] BBS-59999 另一个关联需求" },
+    state: {
+      summary: "请按本工作空间的默认研发流程（Project Dev Harness）独立推进以下 BBS 任务：\n- 任务编号：BBS-58805",
+      updateTime: "2026-12-24T07:30:00Z",
+    },
+  };
+
+  // 1. Even without dispatcherState/harness/watchedTask, diverged forks never beat convOrig
+  const hit1 = pickTargetConversation("58805", [convForkOtherBbs, convForkUnrelated, convOrig]);
+  assert.equal(hit1.conversation.id, "c3df3796-orig");
+
+  // 2. Even if convOrig was archived, diverged forks (via dispatcherState or bbs:none) must NOT be misrouted
+  const archivedOrig = { ...convOrig, annotations: { ...convOrig.annotations, archived: true } };
+  const hitArchived = pickTargetConversation("58805", [convForkOtherBbs, convForkUnrelated, archivedOrig], {
+    dispatched: { "58805": { conversation_id: "c3df3796-orig" } },
+  });
+  assert.equal(hitArchived, null);
+
+  // 3. T=0s immediate fork BEFORE title rename: pinned watched_conv and harness_session protect original owner
+  const convForkJustCreated = {
+    id: "fork-t0-unrenamed",
+    metadata: { tags: ["bbs-auto", "bbs:58805"] },
+    annotations: { archived: false, title: "[🚀 待发版] BBS-58805 开票页面显示供货商信息" },
+    state: { updateTime: "2026-12-24T07:35:00Z" },
+  };
+  const harnessMap = new Map([
+    [
+      hashAntigravitySession("c3df3796-orig"),
+      { task_id: "BBS-58805", bbs_num: "58805", workspace_dir: "/ws", mtime_ms: 1700000000000 },
+    ],
+  ]);
+  const hitT0Harness = pickTargetConversation("58805", [convForkJustCreated, convOrig], null, {
+    harnessSessionByHash: harnessMap,
+  });
+  assert.equal(hitT0Harness.conversation.id, "c3df3796-orig");
+  assert.equal(hitT0Harness.source, "harness_session");
+
+  const hitT0Pinned = pickTargetConversation("58805", [convForkJustCreated, convOrig], null, {
+    watchedTask: { antigravity_conversation_id: "c3df3796-orig", registered_conv_at: "2026-12-24T07:02:00Z" },
+  });
+  assert.equal(hitT0Pinned.conversation.id, "c3df3796-orig");
+  assert.equal(hitT0Pinned.source, "watched_conv");
+
+  // 4. Same-task continuation fork that explicitly keeps BBS-54339 in title AND advances lifecycle stage (verify -> release) wins
+  const oldVerify = {
+    id: "old-54339",
+    metadata: { tags: ["bbs-auto", "bbs:54339"] },
+    annotations: { archived: false, title: "[🧪 待验收] BBS-54339 客户利润分析" },
+    state: { updateTime: "2026-12-22T07:21:00Z" },
+  };
+  const contRelease = {
+    id: "cont-54339",
+    metadata: { tags: ["bbs-auto", "bbs:54339"] },
+    annotations: { archived: false, title: "[🚀 待发版] BBS-54339 客户利润分析" },
+    state: { updateTime: "2026-12-23T08:00:00Z" },
+  };
+  const oldHarnessMap = new Map([
+    [
+      hashAntigravitySession("old-54339"),
+      { task_id: "BBS-54339", bbs_num: "54339", workspace_dir: "/ws", mtime_ms: 1690000000000 },
+    ],
+  ]);
+  const hitCont = pickTargetConversation("54339", [oldVerify, contRelease], null, {
+    harnessSessionByHash: oldHarnessMap,
+  });
+  assert.equal(hitCont.conversation.id, "cont-54339");
+});
+
+test("cmdRegister persists explicit --antigravity-conv-id into watched_tasks and release_tracking", async () => {
+  const tmpDir = await mkdtemp(join(tmpdir(), "watcher-conv-pin-"));
+  try {
+    const statePath = join(tmpDir, "state.json");
+    const cfgPath = join(tmpDir, "config.json");
+    await writeFile(cfgPath, JSON.stringify(BASE_CONFIG));
+    const init = defaultState();
+    init.release_tracking["BBS-58805"] = {
+      task_id: "BBS-58805",
+      required_repos: ["pf-backend"],
+      merged_repos: { "pf-backend": "2026-12-24T07:04:00Z" },
+      deployed_apps: {},
+      deployed_repos: {},
+      status: "merged",
+    };
+    await saveStateAtomic(init, statePath);
+
+    const regRes = await cmdRegister({
+      configPath: cfgPath,
+      statePath,
+      task: "58805",
+      mr: "pf-backend:3069,senguo-pf-easy-mobile:1702",
+      reviewer: "郁晓骏",
+      antigravityConvId: "c3df3796-93cd-400d-9f87-e9bc3feebba4",
+      round: 1,
+    });
+    assert.equal(regRes.ok, true);
+    assert.equal(regRes.task.antigravity_conversation_id, "c3df3796-93cd-400d-9f87-e9bc3feebba4");
+
+    const saved = await loadState(statePath);
+    assert.equal(
+      saved.watched_tasks["BBS-58805"].antigravity_conversation_id,
+      "c3df3796-93cd-400d-9f87-e9bc3feebba4"
+    );
+    assert.equal(
+      saved.release_tracking["BBS-58805"].antigravity_conversation_id,
+      "c3df3796-93cd-400d-9f87-e9bc3feebba4"
+    );
+  } finally {
+    await rm(tmpDir, { recursive: true, force: true });
+  }
 });
 
 test("evaluateDispatchGuard enforces 3-round circuit breaker and max_concurrent queuing", () => {

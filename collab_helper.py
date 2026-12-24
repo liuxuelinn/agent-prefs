@@ -191,27 +191,182 @@ def strip_status_prefix(title, strip_merged_suffix=False):
     return cleaned
 
 
+def _extract_title_bbs_nums(text, allow_bare_5digit=True):
+    s = str(text or "")
+    if not s:
+        return []
+    nums = []
+    seen = set()
+
+    def _push(val):
+        clean = str(val or "").strip()
+        if clean and clean not in seen:
+            seen.add(clean)
+            nums.append(clean)
+
+    for m in re.findall(r"\bBBS[-_#\s]?(\d{4,7})\b", s, flags=re.I):
+        _push(m)
+    for m in re.findall(r"#20\d{6}#(\d{4,7})#", s):
+        _push(m)
+    for m in re.findall(r"(?:bbs\.senguo\.cc/api/s/d/|myTask\?id=)(\d{4,7})\b", s, flags=re.I):
+        _push(m)
+    if allow_bare_5digit:
+        for m in re.findall(r"(?:^|[^\d])(\d{5})(?=$|[^\d])", s):
+            _push(m)
+    return nums
+
+
+def _load_authoritative_bbs_owners():
+    """Return (pinned_by_num, dispatched_by_num, harness_by_session_hash)."""
+    pinned_by_num = {}
+    dispatched_by_num = {}
+    harness_by_hash = {}
+
+    watcher_state = Path.home() / ".config" / "review-watcher" / "state.json"
+    if watcher_state.is_file():
+        try:
+            wdata = json.loads(watcher_state.read_text(encoding="utf-8", errors="ignore"))
+            for section in ("watched_tasks", "release_tracking"):
+                for key, rec in (wdata.get(section) or {}).items():
+                    if not isinstance(rec, dict):
+                        continue
+                    cid = str(rec.get("antigravity_conversation_id") or "").strip()
+                    num = re.sub(r"^BBS-", "", str(rec.get("task_id") or key), flags=re.I).strip()
+                    if cid and num.isdigit() and num not in pinned_by_num:
+                        pinned_by_num[num] = cid
+        except Exception:
+            pass
+
+    disp_state = Path.home() / ".config" / "bbs-dispatcher" / "state.json"
+    if disp_state.is_file():
+        try:
+            ddata = json.loads(disp_state.read_text(encoding="utf-8", errors="ignore"))
+            for key, rec in (ddata.get("dispatched") or {}).items():
+                if not isinstance(rec, dict):
+                    continue
+                cid = str(rec.get("conversation_id") or "").strip()
+                num = re.sub(r"^BBS-", "", str(rec.get("id") or key), flags=re.I).strip()
+                if cid and num.isdigit():
+                    dispatched_by_num[num] = cid
+        except Exception:
+            pass
+
+    work_root = Path.home() / "Work"
+    for pattern in ("pf_code/pf_ws*", "producer_code/ws*"):
+        for ws in sorted(work_root.glob(pattern)):
+            sdir = ws / ".harness" / "hooks" / "sessions"
+            if not sdir.is_dir():
+                continue
+            for sf in sdir.glob("*.json"):
+                try:
+                    sdata = json.loads(sf.read_text(encoding="utf-8", errors="ignore"))
+                    raw_tid = str(sdata.get("task_id") or "").strip()
+                    num = re.sub(r"^BBS-", "", raw_tid, flags=re.I).strip()
+                    if num.isdigit():
+                        mtime = sf.stat().st_mtime
+                        prev = harness_by_hash.get(sf.stem)
+                        if not prev or mtime >= prev[1]:
+                            harness_by_hash[sf.stem] = (num, mtime)
+                except Exception:
+                    pass
+
+    return pinned_by_num, dispatched_by_num, harness_by_hash
+
+
+def _is_authoritative_owner_of_bbs(conv_id, bbs_num, owners=None):
+    cid = str(conv_id or "").strip()
+    num = str(bbs_num or "").strip()
+    if not cid or not num:
+        return False
+    pinned_by_num, dispatched_by_num, harness_by_hash = owners or _load_authoritative_bbs_owners()
+    if pinned_by_num.get(num) == cid or dispatched_by_num.get(num) == cid:
+        return True
+    shash = hashlib.sha256(("antigravity:%s" % cid).encode("utf-8")).hexdigest()
+    hit = harness_by_hash.get(shash)
+    return bool(hit and hit[0] == num)
+
+
+def _score_conversation_for_bbs(conv, num, owners):
+    """Return tuple score (>0 tuple if eligible, None if disqualified/non-matching)."""
+    if not isinstance(conv, dict):
+        return None
+    ann = conv.get("annotations") or {}
+    if ann.get("archived"):
+        return None
+    cid = str(conv.get("id") or "").strip()
+    if not cid:
+        return None
+    meta = conv.get("metadata") or {}
+    st = conv.get("state") or {}
+
+    pinned_by_num, dispatched_by_num, harness_by_hash = owners
+    pinned_id = pinned_by_num.get(num, "")
+    dispatched_id = dispatched_by_num.get(num, "")
+    shash = hashlib.sha256(("antigravity:%s" % cid).encode("utf-8")).hexdigest()
+    harness_hit = harness_by_hash.get(shash)
+    is_harness_target = bool(harness_hit and harness_hit[0] == num)
+    is_harness_other = bool(harness_hit and harness_hit[0] != num)
+    if is_harness_other:
+        return None
+
+    custom_title = str(ann.get("title") or "").strip()
+    summary = str(st.get("summary") or "").strip()
+    ann_tags = [str(t).strip().lower() for t in (ann.get("tags") or [])]
+    meta_tags = [str(t).strip().lower() for t in (meta.get("tags") or [])]
+    tag_target = "bbs:%s" % num
+
+    has_ann_target = tag_target in ann_tags
+    has_ann_none = "bbs:none" in ann_tags
+    has_ann_other = any(t.startswith("bbs:") and t not in (tag_target, "bbs:none") for t in ann_tags)
+    has_meta_target = tag_target in meta_tags
+
+    title_nums = _extract_title_bbs_nums(custom_title, allow_bare_5digit=True)
+    summary_nums = _extract_title_bbs_nums(summary, allow_bare_5digit=False)
+    title_has_target = num in title_nums
+    title_has_other = any(n != num for n in title_nums)
+    summary_has_target = (not custom_title) and (num in summary_nums)
+
+    if (title_has_other and not title_has_target) or (has_ann_other and not title_has_target) or (has_ann_none and not title_has_target):
+        return None
+
+    is_pinned = bool(pinned_id and cid == pinned_id)
+    is_dispatched = bool(dispatched_id and cid == dispatched_id)
+
+    # Fork divergence exclusion: non-empty custom title dropped <num> and no ID-level ownership
+    if custom_title and not title_has_target and not has_ann_target and not is_pinned and not is_harness_target and not is_dispatched:
+        return None
+
+    if not (is_pinned or is_harness_target or has_ann_target or has_meta_target or title_has_target or summary_has_target):
+        return None
+
+    tier = (
+        6 if is_pinned
+        else 5 if is_harness_target
+        else 4 if (has_ann_target or (has_meta_target and title_has_target))
+        else 3 if has_meta_target
+        else 2 if title_has_target
+        else 1
+    )
+    update_time = str(st.get("updateTime") or "")
+    return (tier, 1 if is_dispatched else 0, update_time, cid)
+
+
 def _resolve_bbs_conversation_id(bbs_id, fallback_conv_id=""):
     num = re.sub(r"^BBS-", "", str(bbs_id or "").strip(), flags=re.I)
     if not num.isdigit():
         return fallback_conv_id
-    bbs_re = re.compile(r"\bBBS-%s\b" % re.escape(num), re.I)
-    tag_target = "bbs:%s" % num
+    owners = _load_authoritative_bbs_owners()
 
     if fallback_conv_id:
         try:
             info = _call_conversation_service("GetConversation", {"conversationId": fallback_conv_id})
             conv = info.get("conversation") if isinstance(info, dict) and "conversation" in info else info
-            ann = (conv or {}).get("annotations") or {}
-            meta = (conv or {}).get("metadata") or {}
-            st = (conv or {}).get("state") or {}
-            tags = [str(t).lower() for t in (list(meta.get("tags") or []) + list(ann.get("tags") or []))]
-            title = str(ann.get("title") or st.get("summary") or "")
-            if tag_target in tags or bbs_re.search(title):
+            if _score_conversation_for_bbs(conv, num, owners) is not None:
                 return fallback_conv_id
         except Exception:
             pass
 
+    candidates = []
     page_token = ""
     for _ in range(5):
         req = {"pageSize": 100, "includeArchived": False}
@@ -222,18 +377,15 @@ def _resolve_bbs_conversation_id(bbs_id, fallback_conv_id=""):
             req["pageToken"] = page_token
         res = _call_conversation_service("ListConversations", req)
         for conv in (res.get("conversations") or []):
-            ann = conv.get("annotations") or {}
-            if ann.get("archived"):
-                continue
-            meta = conv.get("metadata") or {}
-            st = conv.get("state") or {}
-            tags = [str(t).lower() for t in (list(meta.get("tags") or []) + list(ann.get("tags") or []))]
-            title = str(ann.get("title") or st.get("summary") or "")
-            if tag_target in tags or bbs_re.search(title):
-                return str(conv.get("id") or "").strip()
+            score = _score_conversation_for_bbs(conv, num, owners)
+            if score is not None:
+                candidates.append(score)
         page_token = str(res.get("nextPageToken") or "").strip()
         if not page_token:
             break
+    if candidates:
+        candidates.sort(reverse=True)
+        return candidates[0][3]
     return ""
 
 
@@ -256,21 +408,59 @@ def cmd_set_status(args):
 
     prefix = STATUS_LABELS[args.status]
     strip_merged = args.status != "release"
-    base_title = (args.title or "").strip()
-    if not base_title:
+    raw_arg_title = (args.title or "").strip()
+    conv = None
+    try:
         info = _call_conversation_service("GetConversation", {"conversationId": conv_id})
         conv = info.get("conversation") if isinstance(info, dict) and "conversation" in info else info
-        ann = (conv or {}).get("annotations") or {}
-        st = (conv or {}).get("state") or {}
+    except Exception:
+        if not raw_arg_title:
+            raise
+
+    ann = (conv or {}).get("annotations") or {}
+    meta = (conv or {}).get("metadata") or {}
+    st = (conv or {}).get("state") or {}
+
+    if not raw_arg_title:
         existing = ann.get("title") or st.get("summary") or "未命名任务"
         base_title = strip_status_prefix(existing, strip_merged_suffix=strip_merged) or "未命名任务"
     else:
-        base_title = strip_status_prefix(base_title, strip_merged_suffix=strip_merged)
+        base_title = strip_status_prefix(raw_arg_title, strip_merged_suffix=strip_merged)
 
     new_title = "%s %s" % (prefix, base_title)
+    annotations_update = {"title": new_title}
+
+    # Auto-detach or rebind mutable annotations.tags when a Forked conversation switches title
+    if raw_arg_title and conv:
+        meta_bbs = [
+            m.group(1)
+            for t in (meta.get("tags") or [])
+            for m in [re.match(r"^bbs:(\d+)$", str(t).strip(), flags=re.I)]
+            if m
+        ]
+        ann_tags_raw = [str(t).strip() for t in (ann.get("tags") or [])]
+        ann_bbs = [
+            m.group(1)
+            for t in ann_tags_raw
+            for m in [re.match(r"^bbs:(\d+)$", t, flags=re.I)]
+            if m
+        ]
+        has_ann_none = any(t.lower() == "bbs:none" for t in ann_tags_raw)
+        title_nums = _extract_title_bbs_nums(base_title, allow_bare_5digit=True)
+        if title_nums:
+            target_num = title_nums[0]
+            if (meta_bbs and target_num not in meta_bbs) or has_ann_none or (ann_bbs and target_num not in ann_bbs):
+                annotations_update["tags"] = ["bbs:%s" % target_num]
+        else:
+            inherited_nums = sorted(set(meta_bbs) | set(ann_bbs))
+            if inherited_nums:
+                owners = _load_authoritative_bbs_owners()
+                if not any(_is_authoritative_owner_of_bbs(conv_id, n, owners) for n in inherited_nums):
+                    annotations_update["tags"] = ["bbs:none"]
+
     _call_conversation_service(
         "UpdateConversation",
-        {"conversationId": conv_id, "annotations": {"title": new_title}},
+        {"conversationId": conv_id, "annotations": annotations_update},
     )
     print(json.dumps({"ok": True, "conversation_id": conv_id, "status": args.status, "title": new_title}, ensure_ascii=False))
     return 0

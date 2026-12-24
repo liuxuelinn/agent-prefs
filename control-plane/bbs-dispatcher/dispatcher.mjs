@@ -137,16 +137,51 @@ export function filterAndSortTasks(rawTasks, currentUserId, config) {
   return normalized;
 }
 
-export function extractBbsIdFromConversation(conv) {
-  const metaTags = conv?.metadata?.tags || [];
-  const annTags = conv?.annotations?.tags || [];
-  for (const tag of [...metaTags, ...annTags]) {
-    const m = String(tag).match(/^bbs:(\d+)$/i);
+export function extractBbsIdFromConversation(conv, dispatcherState = null) {
+  const customTitle = String(conv?.annotations?.title || "").trim();
+  const summary = String(conv?.state?.summary || "").trim();
+  const annTags = (conv?.annotations?.tags || []).map((t) => String(t).trim());
+  const metaTags = (conv?.metadata?.tags || []).map((t) => String(t).trim());
+
+  // 1. Explicit BBS number in mutable custom title wins over inherited fork tags
+  if (customTitle) {
+    const mExplicit =
+      customTitle.match(/\bBBS[-_#\s]?(\d{4,7})\b/i) ||
+      customTitle.match(/#20\d{6}#(\d{4,7})#/) ||
+      customTitle.match(/(?:^|[^\d])(\d{5})(?=$|[^\d])/);
+    if (mExplicit) return mExplicit[1];
+  }
+
+  // 2. Mutable annotations.tags (supports bbs:none detachment on forked non-BBS sessions)
+  if (annTags.some((t) => /^bbs:none$/i.test(t))) return null;
+  for (const tag of annTags) {
+    const m = tag.match(/^bbs:(\d+)$/i);
     if (m) return m[1];
   }
-  const title = String(conv?.annotations?.title || conv?.state?.summary || "");
-  const m = title.match(/\bBBS-(\d+)\b/i);
-  return m ? m[1] : null;
+
+  // 3. Immutable metadata.tags (guard against diverged forks whose custom title dropped <num>)
+  for (const tag of metaTags) {
+    const m = tag.match(/^bbs:(\d+)$/i);
+    if (m) {
+      const metaNum = m[1];
+      if (customTitle) {
+        const origConvId = dispatcherState?.dispatched?.[metaNum]?.conversation_id;
+        if (origConvId && conv?.id && origConvId !== conv.id) {
+          return null;
+        }
+      }
+      return metaNum;
+    }
+  }
+
+  // 4. Prompt-0 summary fallback ONLY when no custom title was set
+  if (!customTitle && summary) {
+    const m =
+      summary.match(/\bBBS[-_#\s]?(\d{4,7})\b/i) ||
+      summary.match(/(?:bbs\.senguo\.cc\/api\/s\/d\/|myTask\?id=)(\d{4,7})\b/i);
+    if (m) return m[1];
+  }
+  return null;
 }
 
 export function isConversationCompleted(conv, completedPrefixes) {
@@ -222,7 +257,7 @@ export function computeSlotPlan({
     if (conv?.annotations?.archived) continue;
     const runState = String(conv?.state?.runState || "");
     const completed = isConversationCompleted(conv, completedPrefixes);
-    const bbsId = extractBbsIdFromConversation(conv);
+    const bbsId = extractBbsIdFromConversation(conv, state);
     if (countAllProjectBbs && !bbsId) continue;
     if (runState === "RUN_STATE_RUNNING" && !completed) {
       runningCount += 1;

@@ -6,6 +6,7 @@ import { join } from "node:path";
 import {
   normalizeBbsId,
   extractAssignedAt,
+  extractBbsIdFromConversation,
   filterAndSortTasks,
   computeSlotPlan,
   extractTaskRepoTargets,
@@ -190,6 +191,31 @@ test("renderTemplate interpolates task placeholders", () => {
     priority_label: "P0",
   });
   assert.equal(out, "[⚙️ 进行中] BBS-54339 客户利润分析 (P0)");
+});
+
+test("extractBbsIdFromConversation ignores stale fork metadata.tags and summary when title diverged", () => {
+  const state = {
+    dispatched: { "58805": { id: "58805", conversation_id: "c3df3796-orig" } },
+  };
+  const forkedNonBbs = {
+    id: "9574e83c-fork",
+    metadata: { tags: ["bbs-auto", "bbs:58805"] },
+    annotations: { title: "[🚀 待发版] 本地并发服务与内存守护全局升级评审" },
+    state: { summary: "请按本工作空间的默认研发流程推进 BBS-58805" },
+  };
+  assert.equal(extractBbsIdFromConversation(forkedNonBbs, state), null);
+
+  const forkedDetached = {
+    ...forkedNonBbs,
+    annotations: { title: "[🚀 待发版] 本地并发服务与内存守护全局升级评审", tags: ["bbs:none"] },
+  };
+  assert.equal(extractBbsIdFromConversation(forkedDetached, null), null);
+
+  const forkedOtherBbs = {
+    ...forkedNonBbs,
+    annotations: { title: "[⚙️ 进行中] BBS-59999 新需求" },
+  };
+  assert.equal(extractBbsIdFromConversation(forkedOtherBbs, state), "59999");
 });
 
 test("extractTaskRepoTargets parses master_mr URLs and branch formats", () => {

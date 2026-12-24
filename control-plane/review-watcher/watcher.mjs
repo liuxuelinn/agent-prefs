@@ -16,6 +16,7 @@
  *   8. One-shot catch-up ONLY on initial ready, reconnect ready, or OS sleep/wake jump.
  */
 
+import { createHash } from "node:crypto";
 import { existsSync, readdirSync, realpathSync } from "node:fs";
 import {
   access,
@@ -1404,39 +1405,329 @@ export async function listProjectConversations(projectId) {
   return { available: true, conversations: all };
 }
 
-export function pickTargetConversation(bbsNum, conversations, dispatcherState = null) {
+export function extractBbsNumsFromText(text, { allowBareFiveDigit = false } = {}) {
+  const s = String(text || "");
+  if (!s) return [];
+  const nums = [];
+  const seen = new Set();
+  const push = (val) => {
+    const clean = String(val || "").trim();
+    if (clean && !seen.has(clean)) {
+      seen.add(clean);
+      nums.push(clean);
+    }
+  };
+  for (const m of s.matchAll(/\bBBS[-_#\s]?(\d{4,7})\b/gi)) push(m[1]);
+  for (const m of s.matchAll(/#20\d{6}#(\d{4,7})#/g)) push(m[1]);
+  for (const m of s.matchAll(/(?:bbs\.senguo\.cc\/api\/s\/d\/|myTask\?id=)(\d{4,7})\b/gi)) push(m[1]);
+  if (allowBareFiveDigit) {
+    for (const m of s.matchAll(/(?:^|[^\d])(\d{5})(?=$|[^\d])/g)) push(m[1]);
+  }
+  return nums;
+}
+
+export function conversationLifecycleRank(title) {
+  const s = String(title || "").trim();
+  if (/^\s*\[✅\s*已完成\]/.test(s)) return 5;
+  if (/^\s*\[(?:📣\s*待播报|💬\s*待同步)\]/.test(s)) return 4;
+  if (/^\s*\[🚀\s*待发版\]/.test(s)) return 3;
+  if (/^\s*\[🧪\s*待验收\]/.test(s)) return 2;
+  if (/^\s*\[(?:⚙️\s*进行中|🤔\s*待拍板|🚧\s*卡住了)\]/.test(s)) return 1;
+  return 0;
+}
+
+export function hashAntigravitySession(convId) {
+  const clean = String(convId || "").trim();
+  if (!clean) return "";
+  return createHash("sha256").update(`antigravity:${clean}`).digest("hex");
+}
+
+const harnessSessionCache = {
+  workspaceKey: "",
+  signature: "",
+  bySessionHash: null,
+};
+
+export async function loadHarnessSessionBindings(workspaceDirOrList, { useCache = true } = {}) {
+  const wsList = (Array.isArray(workspaceDirOrList) ? workspaceDirOrList : [workspaceDirOrList])
+    .map((d) => String(d || "").trim())
+    .filter(Boolean);
+  if (wsList.length === 0) return new Map();
+
+  const sessionFiles = [];
+  for (const wsDir of wsList) {
+    const sessionsDir = join(wsDir, ".harness", "hooks", "sessions");
+    let entries = [];
+    try {
+      entries = await readdir(sessionsDir, { withFileTypes: true });
+    } catch (err) {
+      if (err?.code === "ENOENT") continue;
+      continue;
+    }
+    for (const ent of entries) {
+      if (!ent.isFile() || !ent.name.endsWith(".json")) continue;
+      const fullPath = join(sessionsDir, ent.name);
+      try {
+        const st = await stat(fullPath);
+        sessionFiles.push({
+          wsDir,
+          hash: ent.name.slice(0, -5),
+          fullPath,
+          mtimeMs: st.mtimeMs,
+        });
+      } catch {}
+    }
+  }
+
+  sessionFiles.sort((a, b) => `${a.wsDir}/${a.hash}`.localeCompare(`${b.wsDir}/${b.hash}`));
+  const wsKey = wsList.join("||");
+  const sig = sessionFiles.map((f) => `${f.wsDir}/${f.hash}:${f.mtimeMs}`).join("|");
+  if (
+    useCache &&
+    harnessSessionCache.workspaceKey === wsKey &&
+    harnessSessionCache.signature === sig &&
+    harnessSessionCache.bySessionHash
+  ) {
+    return harnessSessionCache.bySessionHash;
+  }
+
+  const byHash = new Map();
+  for (const sf of sessionFiles) {
+    try {
+      const parsed = JSON.parse(await readFile(sf.fullPath, "utf-8"));
+      const rawTaskId = String(parsed?.task_id || "").trim();
+      if (!rawTaskId) continue;
+      const bbsNum = normalizeBbsNum(rawTaskId);
+      const prev = byHash.get(sf.hash);
+      if (!prev || sf.mtimeMs >= prev.mtime_ms) {
+        byHash.set(sf.hash, {
+          task_id: normalizeTaskId(rawTaskId),
+          bbs_num: bbsNum,
+          workspace_dir: sf.wsDir,
+          mtime_ms: sf.mtimeMs,
+        });
+      }
+    } catch {}
+  }
+
+  if (useCache) {
+    harnessSessionCache.workspaceKey = wsKey;
+    harnessSessionCache.signature = sig;
+    harnessSessionCache.bySessionHash = byHash;
+  }
+  return byHash;
+}
+
+function lookupHarnessSession(convId, harnessSessionByHash) {
+  if (!convId || !harnessSessionByHash || typeof harnessSessionByHash.get !== "function") {
+    return null;
+  }
+  const hash = hashAntigravitySession(convId);
+  return hash ? harnessSessionByHash.get(hash) || null : null;
+}
+
+export function pickTargetConversation(
+  bbsNum,
+  conversations,
+  dispatcherState = null,
+  { watchedTask = null, releaseTask = null, harnessSessionByHash = null } = {}
+) {
   const num = normalizeBbsNum(bbsNum);
   if (!num) return null;
+
+  const pinnedId = String(
+    watchedTask?.antigravity_conversation_id || releaseTask?.antigravity_conversation_id || ""
+  ).trim();
+  const pinnedAtMs = Date.parse(watchedTask?.registered_conv_at || "") || 0;
+  const dispatchedId = String(dispatcherState?.dispatched?.[num]?.conversation_id || "").trim();
+
+  const seenAllIds = new Set((conversations || []).map((c) => c?.id).filter(Boolean));
   const active = (conversations || []).filter((c) => c && !c?.annotations?.archived);
+  const tagRe = new RegExp(`^bbs:${num}$`, "i");
 
-  const byUpdateDesc = (a, b) =>
-    String(b?.state?.updateTime || "").localeCompare(String(a?.state?.updateTime || ""));
+  const descriptors = active.map((c) => {
+    const customTitle = String(c?.annotations?.title || "").trim();
+    const summary = String(c?.state?.summary || "").trim();
+    const annTags = (c?.annotations?.tags || []).map((t) => String(t).trim());
+    const metaTags = (c?.metadata?.tags || []).map((t) => String(t).trim());
+    const hasAnnTarget = annTags.some((t) => tagRe.test(t));
+    const hasAnnNone = annTags.some((t) => /^bbs:none$/i.test(t));
+    const hasAnnOther = annTags.some((t) => /^bbs:\d+$/i.test(t) && !tagRe.test(t));
+    const hasMetaTarget = metaTags.some((t) => tagRe.test(t));
 
-  // 1. Exact tag bbs:<num>
-  const tagged = active
-    .filter((c) => {
-      const tags = [...(c?.metadata?.tags || []), ...(c?.annotations?.tags || [])];
-      return tags.some((t) => new RegExp(`^bbs:${num}$`, "i").test(String(t)));
-    })
-    .sort(byUpdateDesc);
-  if (tagged.length > 0) {
-    return { conversation: tagged[0], source: "tag" };
+    const titleNums = extractBbsNumsFromText(customTitle, { allowBareFiveDigit: true });
+    const summaryNums = extractBbsNumsFromText(summary, { allowBareFiveDigit: false });
+    const titleHasTarget = titleNums.includes(num);
+    const titleHasOther = titleNums.some((n) => n !== num);
+    // Once a custom title exists, never match Prompt-0 state.summary (prevents Fork inheritance hijack)
+    const summaryHasTarget = !customTitle && summaryNums.includes(num);
+
+    const harnessHit = lookupHarnessSession(c.id, harnessSessionByHash);
+    const isHarnessTarget = Boolean(harnessHit && harnessHit.bbs_num === num);
+    const isHarnessOther = Boolean(harnessHit && harnessHit.bbs_num && harnessHit.bbs_num !== num);
+    const isPinned = Boolean(pinnedId && c.id === pinnedId);
+    const isDispatched = Boolean(dispatchedId && c.id === dispatchedId);
+    const stageRank = conversationLifecycleRank(customTitle);
+    const updateTime = String(c?.state?.updateTime || "");
+
+    return {
+      conv: c,
+      id: String(c.id || ""),
+      customTitle,
+      hasAnnTarget,
+      hasAnnNone,
+      hasAnnOther,
+      hasMetaTarget,
+      titleHasTarget,
+      titleHasOther,
+      summaryHasTarget,
+      harnessHit,
+      isHarnessTarget,
+      isHarnessOther,
+      isPinned,
+      isDispatched,
+      stageRank,
+      updateTime,
+    };
+  });
+
+  const anyTaggedWithTitleOrOwner = descriptors.some(
+    (d) =>
+      !d.isHarnessOther &&
+      !d.hasAnnOther &&
+      !(d.titleHasOther && !d.titleHasTarget) &&
+      (d.isPinned ||
+        d.isHarnessTarget ||
+        d.isDispatched ||
+        d.hasAnnTarget ||
+        (d.hasMetaTarget && d.titleHasTarget))
+  );
+
+  const disqualifiedIds = new Set();
+  const eligible = [];
+
+  for (const d of descriptors) {
+    if (d.isHarnessOther) {
+      disqualifiedIds.add(d.id);
+      continue;
+    }
+    if (d.titleHasOther && !d.titleHasTarget) {
+      disqualifiedIds.add(d.id);
+      continue;
+    }
+    if (d.hasAnnOther && !d.titleHasTarget) {
+      disqualifiedIds.add(d.id);
+      continue;
+    }
+    if (d.hasAnnNone && !d.titleHasTarget) {
+      disqualifiedIds.add(d.id);
+      continue;
+    }
+
+    // Fork Title Divergence Guard:
+    // Antigravity Fork clones immutable metadata.tags (e.g. bbs:58805) and state.summary.
+    // When the forked conversation sets a non-empty custom title that drops <num> and has no ID-level ownership, exclude it.
+    const droppedFromCustomTitle =
+      Boolean(d.customTitle) &&
+      !d.titleHasTarget &&
+      !d.hasAnnTarget &&
+      !d.isPinned &&
+      !d.isHarnessTarget &&
+      !d.isDispatched;
+    if (droppedFromCustomTitle) {
+      if (
+        !d.hasMetaTarget ||
+        Boolean(dispatchedId && d.id !== dispatchedId) ||
+        Boolean(pinnedId && d.id !== pinnedId) ||
+        anyTaggedWithTitleOrOwner
+      ) {
+        disqualifiedIds.add(d.id);
+        continue;
+      }
+    }
+
+    const hasPositiveClaim =
+      d.isPinned ||
+      d.isHarnessTarget ||
+      d.hasAnnTarget ||
+      d.hasMetaTarget ||
+      d.titleHasTarget ||
+      d.summaryHasTarget;
+    if (!hasPositiveClaim) continue;
+    eligible.push(d);
   }
 
-  // 2. Title or summary containing BBS-<num>
-  const titled = active
-    .filter((c) => {
-      const text = `${c?.annotations?.title || ""} ${c?.state?.summary || ""}`;
-      return new RegExp(`\\bBBS-${num}\\b`, "i").test(text);
-    })
-    .sort(byUpdateDesc);
-  if (titled.length > 0) {
-    return { conversation: titled[0], source: "title" };
+  if (eligible.length > 0) {
+    const pinnedCandidate = eligible.find((d) => d.isPinned) || null;
+    const harnessCandidates = eligible
+      .filter((d) => d.isHarnessTarget)
+      .sort((a, b) => (b.harnessHit?.mtime_ms || 0) - (a.harnessHit?.mtime_ms || 0));
+
+    // Check if a same-task continuation fork explicitly kept <num> in its title and progressed past an older pinned/bound session
+    const findHigherStageContinuation = (baselineRank, baselineHarnessMs = 0) => {
+      const progressed = eligible
+        .filter(
+          (d) =>
+            d.titleHasTarget &&
+            (d.stageRank > baselineRank ||
+              (d.isHarnessTarget && baselineHarnessMs > 0 && (d.harnessHit?.mtime_ms || 0) > baselineHarnessMs))
+        )
+        .sort((a, b) => b.stageRank - a.stageRank || b.updateTime.localeCompare(a.updateTime));
+      return progressed[0] || null;
+    };
+
+    if (pinnedCandidate) {
+      const takeover = findHigherStageContinuation(pinnedCandidate.stageRank, pinnedAtMs);
+      if (takeover && takeover.id !== pinnedCandidate.id) {
+        return {
+          conversation: takeover.conv,
+          source: takeover.isHarnessTarget ? "harness_session" : takeover.hasAnnTarget || takeover.hasMetaTarget ? "tag" : "title",
+        };
+      }
+      return { conversation: pinnedCandidate.conv, source: "watched_conv" };
+    }
+
+    if (harnessCandidates.length > 0) {
+      const bestHarness = harnessCandidates[0];
+      const takeover = findHigherStageContinuation(bestHarness.stageRank, bestHarness.harnessHit?.mtime_ms || 0);
+      if (takeover && takeover.id !== bestHarness.id) {
+        return {
+          conversation: takeover.conv,
+          source: takeover.hasAnnTarget || takeover.hasMetaTarget ? "tag" : "title",
+        };
+      }
+      return { conversation: bestHarness.conv, source: "harness_session" };
+    }
+
+    // Score remaining tagged / titled candidates:
+    // Mutable ann tag or (meta tag + matching title) > meta tag alone > title match > prompt-0 summary match.
+    // Within same match tier, original dispatched conversation beats an unbound T=0s fork unless the fork progressed further.
+    const scoreOf = (d) => {
+      if (d.hasAnnTarget || (d.hasMetaTarget && d.titleHasTarget)) return 4;
+      if (d.hasMetaTarget) return 3;
+      if (d.titleHasTarget) return 2;
+      return 1;
+    };
+
+    eligible.sort((a, b) => {
+      const sa = scoreOf(a);
+      const sb = scoreOf(b);
+      if (sb !== sa) return sb - sa;
+      if (b.stageRank !== a.stageRank) return b.stageRank - a.stageRank;
+      if (a.isDispatched !== b.isDispatched) return a.isDispatched ? -1 : 1;
+      return b.updateTime.localeCompare(a.updateTime);
+    });
+
+    const winner = eligible[0];
+    const source = winner.hasAnnTarget || winner.hasMetaTarget ? "tag" : "title";
+    return { conversation: winner.conv, source };
   }
 
-  // 3. Fallback ID from bbs-dispatcher/state.json (caller should verify via GetConversation)
-  const dispatchedId = dispatcherState?.dispatched?.[num]?.conversation_id;
-  if (dispatchedId) {
+  // Fallbacks for conversations outside the fetched ListConversations page (skip if already seen & archived/disqualified)
+  if (pinnedId && !seenAllIds.has(pinnedId) && !disqualifiedIds.has(pinnedId)) {
+    return { conversation: { id: pinnedId }, source: "watched_conv", needs_verify: true };
+  }
+  if (dispatchedId && !seenAllIds.has(dispatchedId) && !disqualifiedIds.has(dispatchedId)) {
     return { conversation: { id: dispatchedId }, source: "bbs_dispatcher_state", needs_verify: true };
   }
 
@@ -1450,17 +1741,37 @@ export function unwrapConversation(got) {
   return null;
 }
 
-async function resolveLiveConversation(bbsNum, config) {
-  const [convRes, dispatcherState] = await Promise.all([
-    listProjectConversations(config.project_id),
+async function loadConversationRoutingContext(config, stateOrNull = null, statePath = DEFAULT_STATE_PATH) {
+  const [dispatcherState, harnessSessionByHash, resolvedState] = await Promise.all([
     readFile(config.bbs_dispatcher_state_path, "utf-8")
       .then((t) => JSON.parse(t))
       .catch(() => null),
+    loadHarnessSessionBindings(getWorkspaceDirs(config)).catch(() => new Map()),
+    stateOrNull ? Promise.resolve(stateOrNull) : loadState(statePath).catch(() => null),
+  ]);
+  return { dispatcherState, harnessSessionByHash, state: resolvedState };
+}
+
+function pickConversationWithRoutingContext(bbsNum, conversations, routingCtx) {
+  const num = normalizeBbsNum(bbsNum);
+  const taskId = num ? `BBS-${num}` : "";
+  const st = routingCtx?.state || null;
+  return pickTargetConversation(bbsNum, conversations, routingCtx?.dispatcherState || null, {
+    watchedTask: taskId ? st?.watched_tasks?.[taskId] || null : null,
+    releaseTask: taskId ? st?.release_tracking?.[taskId] || null : null,
+    harnessSessionByHash: routingCtx?.harnessSessionByHash || null,
+  });
+}
+
+async function resolveLiveConversation(bbsNum, config, stateOrNull = null, statePath = DEFAULT_STATE_PATH) {
+  const [convRes, routingCtx] = await Promise.all([
+    listProjectConversations(config.project_id),
+    loadConversationRoutingContext(config, stateOrNull, statePath),
   ]);
   if (!convRes.available) {
     return { available: false, reason: convRes.reason, match: null };
   }
-  const match = pickTargetConversation(bbsNum, convRes.conversations, dispatcherState);
+  const match = pickConversationWithRoutingContext(bbsNum, convRes.conversations, routingCtx);
   if (!match) return { available: true, match: null };
 
   if (match.needs_verify) {
@@ -1470,6 +1781,10 @@ async function resolveLiveConversation(bbsNum, config) {
       });
       const conv = unwrapConversation(got);
       if (!conv || conv?.annotations?.archived) {
+        return { available: true, match: null };
+      }
+      const verified = pickConversationWithRoutingContext(bbsNum, [conv], routingCtx);
+      if (!verified || verified.needs_verify) {
         return { available: true, match: null };
       }
       return {
@@ -2049,10 +2364,8 @@ async function executeDispatchItem(item, { config, statePath, taskIndex }) {
   const entry = taskIndex.byBbsNum.get(bbsNum) || null;
 
   // Phase 1: All network I/O outside state lock
-  const [liveRes, preState] = await Promise.all([
-    resolveLiveConversation(bbsNum, config),
-    loadState(statePath),
-  ]);
+  const preState = await loadState(statePath);
+  const liveRes = await resolveLiveConversation(bbsNum, config, preState, statePath);
   if (!liveRes.available) {
     logWarn("ConversationService unavailable; enqueueing item for retry", { taskId, reason: liveRes.reason });
     await withStateLock(statePath, async () => {
@@ -2284,6 +2597,12 @@ async function executeDispatchItem(item, { config, statePath, taskIndex }) {
         state.release_tracking[taskId].post_deploy_apps_key = [...(item.deployed_apps || [])].sort().join(",");
         state.release_tracking[taskId].status = "post_deploy_verifying";
         state.release_tracking[taskId].updated_at = ts;
+        if (dispatchedConvId) {
+          state.release_tracking[taskId].antigravity_conversation_id = dispatchedConvId;
+        }
+      }
+      if (dispatchedConvId && state.watched_tasks[taskId]) {
+        state.watched_tasks[taskId].antigravity_conversation_id = dispatchedConvId;
       }
       state.stats.post_deploy_dispatched += 1;
     } else {
@@ -2327,6 +2646,8 @@ async function executeDispatchItem(item, { config, statePath, taskIndex }) {
         chat_type: safeChatType,
         last_message_id: latestMsgId || prevWatched?.last_message_id || "",
         auto_fix_round: reservation.autoFixRound,
+        antigravity_conversation_id: dispatchedConvId || prevWatched?.antigravity_conversation_id || "",
+        registered_conv_at: prevWatched?.registered_conv_at || (dispatchedConvId ? ts : ""),
         status: reservation.isCircuitBreak ? "circuit_broken" : intent === "review_passed" ? "verifying_pass" : "processing",
         updated_at: ts,
       };
@@ -2659,10 +2980,14 @@ async function enqueueOrDispatchPostDeploy({
   await executeDispatchItem(dispatchPayload, { config, statePath, taskIndex });
 }
 
-async function updateConversationTitleZeroToken(bbsNum, config, { stage = "deployed", cachedConv = null } = {}) {
+async function updateConversationTitleZeroToken(
+  bbsNum,
+  config,
+  { stage = "deployed", cachedConv = null, statePath = DEFAULT_STATE_PATH } = {}
+) {
   let conv = cachedConv;
   if (!conv) {
-    const live = await resolveLiveConversation(bbsNum, config);
+    const live = await resolveLiveConversation(bbsNum, config, null, statePath);
     if (!live.available) {
       return { updated: false, reason: live.reason };
     }
@@ -2730,13 +3055,18 @@ export async function handleCodeupEvent({ msg, verdict, config, statePath, taskI
         }
       }
     }
-    const convRes = await listProjectConversations(config.project_id);
+    const [preState, convRes, routingCtx] = await Promise.all([
+      loadState(statePath),
+      listProjectConversations(config.project_id),
+      loadConversationRoutingContext(config, null, statePath),
+    ]);
+    routingCtx.state = preState;
     const convs = convRes.available ? convRes.conversations : [];
 
     for (const bbsNum of bbsNums || []) {
       const taskId = `BBS-${bbsNum}`;
       const entry = taskIndex.byBbsNum.get(bbsNum) || null;
-      const convMatch = pickTargetConversation(bbsNum, convs);
+      const convMatch = pickConversationWithRoutingContext(bbsNum, convs, routingCtx);
       const isOurs = Boolean(entry || (author && author === config.self.name) || convMatch?.conversation?.id);
       if (!isOurs) continue;
 
@@ -2809,6 +3139,7 @@ export async function handleCodeupEvent({ msg, verdict, config, statePath, taskI
         titleResult = await updateConversationTitleZeroToken(bbsNum, config, {
           stage: "merged",
           cachedConv: convMatch?.needs_verify ? null : convMatch?.conversation || null,
+          statePath,
         });
       }
 
@@ -2860,6 +3191,7 @@ export async function handleCodeupEvent({ msg, verdict, config, statePath, taskI
         await updateConversationTitleZeroToken(bbsNum, config, {
           stage: "deployed",
           cachedConv: convMatch?.needs_verify ? null : convMatch?.conversation || null,
+          statePath,
         });
         const lastTrigMs = Date.parse(snapshot.post_deploy_triggered_at || "");
         const recentlyTriggered = !Number.isNaN(lastTrigMs) && Date.now() - lastTrigMs < 30 * 60 * 1000;
@@ -2904,10 +3236,12 @@ export async function handleCodeupEvent({ msg, verdict, config, statePath, taskI
 
   if (intent === "mr_deployed") {
     const { app_name: appName, repo, items } = verdict.codeup;
-    const [preState, convRes] = await Promise.all([
+    const [preState, convRes, routingCtx] = await Promise.all([
       loadState(statePath),
       listProjectConversations(config.project_id),
+      loadConversationRoutingContext(config, null, statePath),
     ]);
+    routingCtx.state = preState;
     const convs = convRes.available ? convRes.conversations : [];
     const appRepoMap = config?.codeup?.app_repo_map || {};
 
@@ -2915,7 +3249,7 @@ export async function handleCodeupEvent({ msg, verdict, config, statePath, taskI
       const { bbs_num: bbsNum, task_id: taskId, declared_ends: declaredEnds } = item;
       const entry = taskIndex.byBbsNum.get(bbsNum) || null;
       const hasTracking = Boolean(preState.release_tracking?.[taskId]);
-      const convMatch = pickTargetConversation(bbsNum, convs);
+      const convMatch = pickConversationWithRoutingContext(bbsNum, convs, routingCtx);
       if (!entry && !hasTracking && !convMatch?.conversation?.id) continue;
 
       const entryRepos = [
@@ -2981,6 +3315,7 @@ export async function handleCodeupEvent({ msg, verdict, config, statePath, taskI
         titleResult = await updateConversationTitleZeroToken(bbsNum, config, {
           stage: "deployed",
           cachedConv: convMatch?.needs_verify ? null : convMatch?.conversation || null,
+          statePath,
         });
       }
 
@@ -3055,6 +3390,7 @@ export async function handleCodeupEvent({ msg, verdict, config, statePath, taskI
           const doneTitle = await updateConversationTitleZeroToken(bbsNum, config, {
             stage: "done",
             cachedConv: convMatch?.needs_verify ? null : convMatch?.conversation || null,
+            statePath,
           });
           await withStateLock(statePath, async () => {
             const s = await loadState(statePath);
@@ -3232,9 +3568,10 @@ async function cmdDaemon(args) {
     );
     if (!hasDueCandidate) return;
 
-    const [toPrune, convRes] = await Promise.all([
+    const [toPrune, convRes, routingCtx] = await Promise.all([
       computePrunedTriggerIds(preState.active_triggers),
       listProjectConversations(config.project_id),
+      loadConversationRoutingContext(config, preState, args.statePath),
     ]);
     const convs = convRes.available ? convRes.conversations : null;
 
@@ -3260,7 +3597,9 @@ async function cmdDaemon(args) {
           if (q.task_id && s.active_triggers[q.task_id]) return false;
           if (convs && q.task_id) {
             const bbsNum = normalizeBbsNum(q.task_id);
-            const matched = bbsNum ? pickTargetConversation(bbsNum, convs)?.conversation : null;
+            const matched = bbsNum
+              ? pickConversationWithRoutingContext(bbsNum, convs, { ...routingCtx, state: s })?.conversation
+              : null;
             if (matched?.state?.runState === "RUN_STATE_RUNNING") return false;
           }
           return true;
@@ -3450,10 +3789,65 @@ async function cmdDaemon(args) {
 // CLI Subcommands: register / resolve-task / status / test-route / smoke-env
 // ============================================================================
 
+async function resolveCallerAntigravityConvId(taskId, explicitConvId = "", config = {}) {
+  const explicit = String(explicitConvId || "").trim();
+  if (explicit) return explicit;
+
+  const envId = String(process.env.ANTIGRAVITY_CONVERSATION_ID || "").trim();
+  if (!envId) return "";
+
+  const num = normalizeBbsNum(taskId);
+  if (!num) return envId;
+
+  try {
+    const [got, harnessSessionByHash] = await Promise.all([
+      callConversationService("GetConversation", { conversationId: envId }),
+      loadHarnessSessionBindings(getWorkspaceDirs(config)).catch(() => new Map()),
+    ]);
+    if (got?.unavailable) return envId;
+    const conv = unwrapConversation(got);
+    if (!conv) return "";
+    if (conv?.annotations?.archived) return "";
+
+    const harnessHit = lookupHarnessSession(envId, harnessSessionByHash);
+    if (harnessHit?.bbs_num) {
+      return harnessHit.bbs_num === num ? envId : "";
+    }
+
+    const customTitle = String(conv?.annotations?.title || "").trim();
+    const summary = String(conv?.state?.summary || "").trim();
+    const annTags = (conv?.annotations?.tags || []).map((t) => String(t).trim());
+    const metaTags = (conv?.metadata?.tags || []).map((t) => String(t).trim());
+    const tagRe = new RegExp(`^bbs:${num}$`, "i");
+    const hasAnnTarget = annTags.some((t) => tagRe.test(t));
+    const hasAnnNone = annTags.some((t) => /^bbs:none$/i.test(t));
+    const hasAnnOther = annTags.some((t) => /^bbs:\d+$/i.test(t) && !tagRe.test(t));
+    const hasMetaTarget = metaTags.some((t) => tagRe.test(t));
+
+    const titleNums = extractBbsNumsFromText(customTitle, { allowBareFiveDigit: true });
+    const summaryNums = extractBbsNumsFromText(summary, { allowBareFiveDigit: false });
+    const titleHasTarget = titleNums.includes(num);
+    const titleHasOther = titleNums.some((n) => n !== num);
+
+    if (hasAnnNone || hasAnnOther || (titleHasOther && !titleHasTarget)) return "";
+    if (titleHasTarget || hasAnnTarget) return envId;
+    if (!customTitle && (hasMetaTarget || summaryNums.includes(num))) return envId;
+    // Unrelated admin/troubleshooting conversation (customTitle set without <num>) -> do not hijack binding
+    return "";
+  } catch {
+    return envId;
+  }
+}
+
 export async function cmdRegister(args) {
   const taskId = normalizeTaskId(args.task);
   if (!taskId) throw new Error("--task is required");
   const config = await loadConfig(args.configPath).catch(() => ({}));
+  const callerAgConvId = await resolveCallerAntigravityConvId(
+    taskId,
+    args.antigravityConvId,
+    config
+  );
   const mrRefs = String(args.mr || "")
     .split(",")
     .map((s) => s.trim())
@@ -3479,6 +3873,7 @@ export async function cmdRegister(args) {
     const resolvedIdentity = resolveReviewerIdentity(reviewerName, config, state);
     const reviewerOpenId = args.reviewerOpenId || prev.reviewer_open_id || resolvedIdentity.reviewer_open_id || "";
     const convId = args.convId || prev.dingtalk_conversation_id || resolvedIdentity.dingtalk_conversation_id || "";
+    const agConvId = callerAgConvId || prev.antigravity_conversation_id || "";
     state.watched_tasks[taskId] = {
       task_id: taskId,
       mr_refs: mergedMr,
@@ -3488,9 +3883,14 @@ export async function cmdRegister(args) {
       chat_type: args.chatType || prev.chat_type || "direct",
       last_message_id: lastMsgId,
       auto_fix_round: args.round !== null ? Number(args.round) : Number(prev.auto_fix_round || 0),
+      antigravity_conversation_id: agConvId,
+      registered_conv_at: callerAgConvId ? ts : (prev.registered_conv_at || ""),
       status: "waiting_review",
       updated_at: ts,
     };
+    if (agConvId && state.release_tracking[taskId]) {
+      state.release_tracking[taskId].antigravity_conversation_id = agConvId;
+    }
     await saveStateAtomic(state, args.statePath);
     return { ok: true, task: state.watched_tasks[taskId] };
   });
@@ -3499,15 +3899,29 @@ export async function cmdRegister(args) {
 async function cmdResolveTask(args) {
   const taskId = normalizeTaskId(args.task);
   const status = String(args.status || "").trim();
-  const allowed = new Set(["passed", "circuit_broken", "awaiting_user", "waiting_review"]);
+  const allowed = new Set(["passed", "merged", "circuit_broken", "awaiting_user", "waiting_review"]);
   if (!taskId) throw new Error("--task is required");
   if (!allowed.has(status)) throw new Error(`--status must be one of: ${[...allowed].join(", ")}`);
+  const config = await loadConfig(args.configPath).catch(() => ({}));
+  const callerAgConvId = await resolveCallerAntigravityConvId(
+    taskId,
+    args.antigravityConvId,
+    config
+  );
 
   return withStateLock(args.statePath, async () => {
     const state = await loadState(args.statePath);
+    const ts = nowIso();
     const prev = state.watched_tasks[taskId] || { task_id: taskId, mr_refs: [], auto_fix_round: 0 };
     prev.status = status;
-    prev.updated_at = nowIso();
+    prev.updated_at = ts;
+    if (callerAgConvId) {
+      prev.antigravity_conversation_id = callerAgConvId;
+      prev.registered_conv_at = ts;
+      if (state.release_tracking[taskId]) {
+        state.release_tracking[taskId].antigravity_conversation_id = callerAgConvId;
+      }
+    }
     state.watched_tasks[taskId] = prev;
     delete state.active_triggers[taskId];
     await saveStateAtomic(state, args.statePath);
@@ -3632,7 +4046,7 @@ async function cmdTestRoute(args) {
   let guard = null;
   let previewTitle = null;
   if (verdict.action === "trigger") {
-    const live = await resolveLiveConversation(verdict.target.bbs_num, config);
+    const live = await resolveLiveConversation(verdict.target.bbs_num, config, state, args.statePath);
     conversationMatch = live.available
       ? live.match
         ? { id: live.match.conversation.id, source: live.match.source, title: live.match.conversation?.annotations?.title || "" }
@@ -3648,7 +4062,7 @@ async function cmdTestRoute(args) {
   } else if (verdict.action === "codeup_event") {
     const firstNum = verdict.codeup?.bbs_nums?.[0] || verdict.codeup?.items?.[0]?.bbs_num || "";
     if (firstNum) {
-      const live = await resolveLiveConversation(firstNum, config);
+      const live = await resolveLiveConversation(firstNum, config, state, args.statePath);
       if (live.available && live.match?.conversation) {
         const cur = live.match.conversation.annotations?.title || live.match.conversation.state?.summary || "";
         conversationMatch = { id: live.match.conversation.id, source: live.match.source, title: cur };
@@ -3744,6 +4158,7 @@ function parseCliArgs(argv) {
     reviewer: "",
     reviewerOpenId: "",
     convId: "",
+    antigravityConvId: "",
     chatType: "",
     lastMsgId: "",
     round: null,
@@ -3769,6 +4184,7 @@ function parseCliArgs(argv) {
     else if (a === "--reviewer") args.reviewer = argv[++i];
     else if (a === "--reviewer-open-id") args.reviewerOpenId = argv[++i];
     else if (a === "--conv-id") args.convId = argv[++i];
+    else if (a === "--antigravity-conv-id") args.antigravityConvId = argv[++i];
     else if (a === "--chat-type") args.chatType = argv[++i];
     else if (a === "--last-msg-id") args.lastMsgId = argv[++i];
     else if (a === "--round") args.round = Number(argv[++i]);
@@ -3791,8 +4207,8 @@ async function main() {
         "Usage:",
         "  watcher.mjs daemon [--config <path>] [--state <path>]",
         "  watcher.mjs status [--state <path>]",
-        "  watcher.mjs register --task <BBS-id> [--mr <repo:num,...>] [--reviewer <name>] [--reviewer-open-id <id>] [--conv-id <id>] [--chat-type <direct|group>] [--last-msg-id <id>] [--round <N>]",
-        "  watcher.mjs resolve-task --task <BBS-id> --status <passed|circuit_broken|awaiting_user|waiting_review>",
+        "  watcher.mjs register --task <BBS-id> [--mr <repo:num,...>] [--reviewer <name>] [--reviewer-open-id <id>] [--conv-id <id>] [--antigravity-conv-id <uuid>] [--chat-type <direct|group>] [--last-msg-id <id>] [--round <N>]",
+        "  watcher.mjs resolve-task --task <BBS-id> --status <passed|circuit_broken|awaiting_user|waiting_review> [--antigravity-conv-id <uuid>]",
         "  watcher.mjs complete-broadcast --task <BBS-id>",
         "  watcher.mjs test-route --text <msg> [--sender <name>] [--sender-open-id <id>] [--conv-id <id>] [--chat-type <direct|group>] [--dry-run]",
         "  watcher.mjs smoke-env [--config <path>]",
