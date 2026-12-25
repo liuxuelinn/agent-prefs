@@ -123,8 +123,10 @@ export async function loadConfig(configPath = DEFAULT_CONFIG_PATH) {
     enabled: true,
     workspace_dir: "/Users/edy/Work/pf_code/pf_ws2",
     workspace_dirs: [],
+    workspace_projects: {},
     reviewer_directory: {},
     project_id: "",
+    project_ids: [],
     bbs_dispatcher_state_path: join(homedir(), ".config", "bbs-dispatcher", "state.json"),
     debounce_ms: 20_000,
     max_wait_ms: 60_000,
@@ -1526,11 +1528,92 @@ function lookupHarnessSession(convId, harnessSessionByHash) {
   return hash ? harnessSessionByHash.get(hash) || null : null;
 }
 
+export function buildWorkspaceProjectMap(config = {}, conversations = [], harnessSessionByHash = null) {
+  const byWorkspace = new Map();
+  const allowedProjectIds = new Set();
+
+  const addProjectId = (pid) => {
+    const clean = String(pid || "").trim();
+    if (clean && clean !== "outside-of-project") {
+      allowedProjectIds.add(clean);
+    }
+  };
+
+  if (config?.workspace_projects && typeof config.workspace_projects === "object") {
+    for (const [ws, pid] of Object.entries(config.workspace_projects)) {
+      const cleanWs = String(ws || "").trim();
+      const cleanPid = String(pid || "").trim();
+      if (cleanWs && cleanPid) {
+        byWorkspace.set(cleanWs, cleanPid);
+        addProjectId(cleanPid);
+      }
+    }
+  }
+
+  const defaultWs = String(config?.workspace_dir || "").trim();
+  const defaultPid = String(config?.project_id || "").trim();
+  if (defaultPid) {
+    addProjectId(defaultPid);
+    if (defaultWs && !byWorkspace.has(defaultWs)) {
+      byWorkspace.set(defaultWs, defaultPid);
+    }
+  }
+
+  if (Array.isArray(config?.project_ids)) {
+    for (const pid of config.project_ids) addProjectId(pid);
+  }
+
+  // Dynamically infer workspace_dir -> projectId from live conversations bound in .harness/hooks/sessions
+  const inferredBest = new Map();
+  for (const conv of conversations || []) {
+    const convId = String(conv?.id || "").trim();
+    const convPid = String(conv?.metadata?.projectId || "").trim();
+    if (!convId || !convPid || convPid === "outside-of-project") continue;
+    const hit = lookupHarnessSession(convId, harnessSessionByHash);
+    const hitWs = String(hit?.workspace_dir || "").trim();
+    if (!hitWs) continue;
+    addProjectId(convPid);
+    if (byWorkspace.has(hitWs)) continue;
+    const scoreMs = Number(hit?.mtime_ms || 0) || Date.parse(conv?.state?.updateTime || "") || 0;
+    const prev = inferredBest.get(hitWs);
+    if (!prev || scoreMs >= prev.scoreMs) {
+      inferredBest.set(hitWs, { projectId: convPid, scoreMs });
+    }
+  }
+  for (const [ws, info] of inferredBest.entries()) {
+    if (!byWorkspace.has(ws)) {
+      byWorkspace.set(ws, info.projectId);
+    }
+  }
+
+  return { byWorkspace, allowedProjectIds };
+}
+
+export function resolveFallbackProjectId({
+  config = {},
+  workspaceDir = "",
+  conversations = [],
+  harnessSessionByHash = null,
+} = {}) {
+  const cleanWs = String(workspaceDir || "").trim();
+  const { byWorkspace } = buildWorkspaceProjectMap(config, conversations, harnessSessionByHash);
+  if (cleanWs && byWorkspace.has(cleanWs)) {
+    return byWorkspace.get(cleanWs);
+  }
+  return String(config?.project_id || "").trim() || undefined;
+}
+
 export function pickTargetConversation(
   bbsNum,
   conversations,
   dispatcherState = null,
-  { watchedTask = null, releaseTask = null, harnessSessionByHash = null } = {}
+  {
+    watchedTask = null,
+    releaseTask = null,
+    harnessSessionByHash = null,
+    allowedProjectIds = null,
+    preferredProjectId = "",
+  } = {}
 ) {
   const num = normalizeBbsNum(bbsNum);
   if (!num) return null;
@@ -1567,6 +1650,13 @@ export function pickTargetConversation(
     const isHarnessOther = Boolean(harnessHit && harnessHit.bbs_num && harnessHit.bbs_num !== num);
     const isPinned = Boolean(pinnedId && c.id === pinnedId);
     const isDispatched = Boolean(dispatchedId && c.id === dispatchedId);
+    const convProjectId = String(c?.metadata?.projectId || "").trim();
+    const isPreferredProject = Boolean(preferredProjectId && convProjectId === preferredProjectId);
+    const isAllowedProject =
+      !allowedProjectIds ||
+      allowedProjectIds.size === 0 ||
+      !convProjectId ||
+      allowedProjectIds.has(convProjectId);
     const stageRank = conversationLifecycleRank(customTitle);
     const updateTime = String(c?.state?.updateTime || "");
 
@@ -1586,6 +1676,9 @@ export function pickTargetConversation(
       isHarnessOther,
       isPinned,
       isDispatched,
+      convProjectId,
+      isPreferredProject,
+      isAllowedProject,
       stageRank,
       updateTime,
     };
@@ -1644,6 +1737,11 @@ export function pickTargetConversation(
         disqualifiedIds.add(d.id);
         continue;
       }
+    }
+
+    const hasStrongOwnership = d.isPinned || d.isHarnessTarget || d.isDispatched;
+    if (!hasStrongOwnership && !d.isAllowedProject) {
+      continue;
     }
 
     const hasPositiveClaim =
@@ -1713,6 +1811,7 @@ export function pickTargetConversation(
       const sa = scoreOf(a);
       const sb = scoreOf(b);
       if (sb !== sa) return sb - sa;
+      if (a.isPreferredProject !== b.isPreferredProject) return a.isPreferredProject ? -1 : 1;
       if (b.stageRank !== a.stageRank) return b.stageRank - a.stageRank;
       if (a.isDispatched !== b.isDispatched) return a.isDispatched ? -1 : 1;
       return b.updateTime.localeCompare(a.updateTime);
@@ -1749,30 +1848,52 @@ async function loadConversationRoutingContext(config, stateOrNull = null, stateP
     loadHarnessSessionBindings(getWorkspaceDirs(config)).catch(() => new Map()),
     stateOrNull ? Promise.resolve(stateOrNull) : loadState(statePath).catch(() => null),
   ]);
-  return { dispatcherState, harnessSessionByHash, state: resolvedState };
+  return { config, dispatcherState, harnessSessionByHash, state: resolvedState };
 }
 
-function pickConversationWithRoutingContext(bbsNum, conversations, routingCtx) {
+function pickConversationWithRoutingContext(bbsNum, conversations, routingCtx, { workspaceDir = "" } = {}) {
   const num = normalizeBbsNum(bbsNum);
   const taskId = num ? `BBS-${num}` : "";
   const st = routingCtx?.state || null;
+  const { byWorkspace, allowedProjectIds } = buildWorkspaceProjectMap(
+    routingCtx?.config || {},
+    conversations,
+    routingCtx?.harnessSessionByHash || null
+  );
+  const preferredProjectId = workspaceDir ? byWorkspace.get(String(workspaceDir).trim()) || "" : "";
   return pickTargetConversation(bbsNum, conversations, routingCtx?.dispatcherState || null, {
     watchedTask: taskId ? st?.watched_tasks?.[taskId] || null : null,
     releaseTask: taskId ? st?.release_tracking?.[taskId] || null : null,
     harnessSessionByHash: routingCtx?.harnessSessionByHash || null,
+    allowedProjectIds,
+    preferredProjectId,
   });
 }
 
-async function resolveLiveConversation(bbsNum, config, stateOrNull = null, statePath = DEFAULT_STATE_PATH) {
+async function resolveLiveConversation(
+  bbsNum,
+  config,
+  stateOrNull = null,
+  statePath = DEFAULT_STATE_PATH,
+  { workspaceDir = "" } = {}
+) {
   const [convRes, routingCtx] = await Promise.all([
-    listProjectConversations(config.project_id),
+    listProjectConversations(""),
     loadConversationRoutingContext(config, stateOrNull, statePath),
   ]);
   if (!convRes.available) {
-    return { available: false, reason: convRes.reason, match: null };
+    return { available: false, reason: convRes.reason, match: null, fallbackProjectId: undefined };
   }
-  const match = pickConversationWithRoutingContext(bbsNum, convRes.conversations, routingCtx);
-  if (!match) return { available: true, match: null };
+  const fallbackProjectId = resolveFallbackProjectId({
+    config,
+    workspaceDir,
+    conversations: convRes.conversations,
+    harnessSessionByHash: routingCtx.harnessSessionByHash,
+  });
+  const match = pickConversationWithRoutingContext(bbsNum, convRes.conversations, routingCtx, {
+    workspaceDir,
+  });
+  if (!match) return { available: true, match: null, fallbackProjectId };
 
   if (match.needs_verify) {
     try {
@@ -1781,21 +1902,24 @@ async function resolveLiveConversation(bbsNum, config, stateOrNull = null, state
       });
       const conv = unwrapConversation(got);
       if (!conv || conv?.annotations?.archived) {
-        return { available: true, match: null };
+        return { available: true, match: null, fallbackProjectId };
       }
-      const verified = pickConversationWithRoutingContext(bbsNum, [conv], routingCtx);
+      const verified = pickConversationWithRoutingContext(bbsNum, [conv], routingCtx, {
+        workspaceDir,
+      });
       if (!verified || verified.needs_verify) {
-        return { available: true, match: null };
+        return { available: true, match: null, fallbackProjectId };
       }
       return {
         available: true,
         match: { conversation: conv, source: match.source },
+        fallbackProjectId,
       };
     } catch {
-      return { available: true, match: null };
+      return { available: true, match: null, fallbackProjectId };
     }
   }
-  return { available: true, match };
+  return { available: true, match, fallbackProjectId };
 }
 
 export function evaluateDispatchGuard({
@@ -2365,7 +2489,9 @@ async function executeDispatchItem(item, { config, statePath, taskIndex }) {
 
   // Phase 1: All network I/O outside state lock
   const preState = await loadState(statePath);
-  const liveRes = await resolveLiveConversation(bbsNum, config, preState, statePath);
+  const liveRes = await resolveLiveConversation(bbsNum, config, preState, statePath, {
+    workspaceDir: entry?.workspace_dir || "",
+  });
   if (!liveRes.available) {
     logWarn("ConversationService unavailable; enqueueing item for retry", { taskId, reason: liveRes.reason });
     await withStateLock(statePath, async () => {
@@ -2530,7 +2656,7 @@ async function executeDispatchItem(item, { config, statePath, taskIndex }) {
           ? `[📣 待播报] ${taskId} 上线验收与播报准备`
           : `[${reservation.isCircuitBreak ? "🤔 待拍板" : "⚙️ 进行中"}] ${taskId} 审查意见处理`;
       const created = await callConversationService("CreateConversation", {
-        projectId: config.project_id || undefined,
+        projectId: liveRes.fallbackProjectId || config.project_id || undefined,
         title: fallbackTitle,
         model: config?.dispatch?.fallback_model || "pro",
         tags: [intent === "post_deploy_verify" ? "post-deploy-auto" : "review-auto", ...(bbsNum ? [`bbs:${bbsNum}`] : [])],
@@ -3057,7 +3183,7 @@ export async function handleCodeupEvent({ msg, verdict, config, statePath, taskI
     }
     const [preState, convRes, routingCtx] = await Promise.all([
       loadState(statePath),
-      listProjectConversations(config.project_id),
+      listProjectConversations(""),
       loadConversationRoutingContext(config, null, statePath),
     ]);
     routingCtx.state = preState;
@@ -3066,7 +3192,9 @@ export async function handleCodeupEvent({ msg, verdict, config, statePath, taskI
     for (const bbsNum of bbsNums || []) {
       const taskId = `BBS-${bbsNum}`;
       const entry = taskIndex.byBbsNum.get(bbsNum) || null;
-      const convMatch = pickConversationWithRoutingContext(bbsNum, convs, routingCtx);
+      const convMatch = pickConversationWithRoutingContext(bbsNum, convs, routingCtx, {
+        workspaceDir: entry?.workspace_dir || "",
+      });
       const isOurs = Boolean(entry || (author && author === config.self.name) || convMatch?.conversation?.id);
       if (!isOurs) continue;
 
@@ -3238,7 +3366,7 @@ export async function handleCodeupEvent({ msg, verdict, config, statePath, taskI
     const { app_name: appName, repo, items } = verdict.codeup;
     const [preState, convRes, routingCtx] = await Promise.all([
       loadState(statePath),
-      listProjectConversations(config.project_id),
+      listProjectConversations(""),
       loadConversationRoutingContext(config, null, statePath),
     ]);
     routingCtx.state = preState;
@@ -3249,7 +3377,9 @@ export async function handleCodeupEvent({ msg, verdict, config, statePath, taskI
       const { bbs_num: bbsNum, task_id: taskId, declared_ends: declaredEnds } = item;
       const entry = taskIndex.byBbsNum.get(bbsNum) || null;
       const hasTracking = Boolean(preState.release_tracking?.[taskId]);
-      const convMatch = pickConversationWithRoutingContext(bbsNum, convs, routingCtx);
+      const convMatch = pickConversationWithRoutingContext(bbsNum, convs, routingCtx, {
+        workspaceDir: entry?.workspace_dir || "",
+      });
       if (!entry && !hasTracking && !convMatch?.conversation?.id) continue;
 
       const entryRepos = [
@@ -3570,7 +3700,7 @@ async function cmdDaemon(args) {
 
     const [toPrune, convRes, routingCtx] = await Promise.all([
       computePrunedTriggerIds(preState.active_triggers),
-      listProjectConversations(config.project_id),
+      listProjectConversations(""),
       loadConversationRoutingContext(config, preState, args.statePath),
     ]);
     const convs = convRes.available ? convRes.conversations : null;
@@ -4112,7 +4242,7 @@ async function cmdTestRoute(args) {
 async function cmdSmokeEnv(args) {
   const config = await loadConfig(args.configPath);
   const taskIndex = await buildTaskIndex(getWorkspaceDirs(config), { useCache: false });
-  const convRes = await listProjectConversations(config.project_id);
+  const convRes = await listProjectConversations("");
   const dwsOk = await fileExists(config.bins.dws);
   const agentapiOk = await fileExists(config.bins.agentapi);
 

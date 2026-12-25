@@ -6,6 +6,10 @@
     "/Users/edy/Work/pf_code/pf_ws2",
     "/Users/edy/Work/pf_code/pf_ws1"
   ],
+  "workspace_projects": {
+    "/Users/edy/Work/pf_code/pf_ws2": "4371cffa-5244-4cd9-ba76-642552b4e559",
+    "/Users/edy/Work/pf_code/pf_ws1": "7f4fcb5f-c776-4ca9-83b8-47a1e76efef3"
+  },
   "project_id": "4371cffa-5244-4cd9-ba76-642552b4e559",
   "bbs_dispatcher_state_path": "/Users/edy/.config/bbs-dispatcher/state.json",
   "reviewer_directory": {

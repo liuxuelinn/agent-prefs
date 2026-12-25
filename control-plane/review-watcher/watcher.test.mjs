@@ -12,6 +12,8 @@ import {
   BurstAggregator,
   pickTargetConversation,
   hashAntigravitySession,
+  buildWorkspaceProjectMap,
+  resolveFallbackProjectId,
   evaluateDispatchGuard,
   parseBackoffDelay,
   defaultState,
@@ -1311,4 +1313,112 @@ test("handleCodeupEvent processes mr_merged cleanly without ReferenceError and r
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+test("buildWorkspaceProjectMap & resolveFallbackProjectId combine static config with harness inference", () => {
+  const convWs3 = "conv-ws3-harness";
+  const harnessByHash = new Map([
+    [
+      hashAntigravitySession(convWs3),
+      { task_id: "BBS-60001", bbs_num: "60001", workspace_dir: "/work/pf_ws3", mtime_ms: 2000 },
+    ],
+  ]);
+  const conversations = [
+    { id: convWs3, metadata: { projectId: "proj-ws3" }, state: { updateTime: "2026-12-25T06:00:00Z" } },
+    { id: "conv-outside", metadata: { projectId: "outside-of-project" }, state: {} },
+  ];
+  const cfg = {
+    workspace_dir: "/work/pf_ws2",
+    project_id: "proj-ws2",
+    workspace_projects: {
+      "/work/pf_ws2": "proj-ws2",
+      "/work/pf_ws1": "proj-ws1",
+    },
+  };
+
+  const { byWorkspace, allowedProjectIds } = buildWorkspaceProjectMap(cfg, conversations, harnessByHash);
+  assert.equal(byWorkspace.get("/work/pf_ws2"), "proj-ws2");
+  assert.equal(byWorkspace.get("/work/pf_ws1"), "proj-ws1");
+  assert.equal(byWorkspace.get("/work/pf_ws3"), "proj-ws3");
+  assert.ok(allowedProjectIds.has("proj-ws1"));
+  assert.ok(allowedProjectIds.has("proj-ws2"));
+  assert.ok(allowedProjectIds.has("proj-ws3"));
+  assert.ok(!allowedProjectIds.has("outside-of-project"));
+
+  assert.equal(
+    resolveFallbackProjectId({ config: cfg, workspaceDir: "/work/pf_ws1", conversations, harnessSessionByHash: harnessByHash }),
+    "proj-ws1"
+  );
+  assert.equal(
+    resolveFallbackProjectId({ config: cfg, workspaceDir: "/work/pf_ws3", conversations, harnessSessionByHash: harnessByHash }),
+    "proj-ws3"
+  );
+  assert.equal(
+    resolveFallbackProjectId({ config: cfg, workspaceDir: "/work/unknown", conversations, harnessSessionByHash: harnessByHash }),
+    "proj-ws2"
+  );
+});
+
+test("pickTargetConversation guards weak title matches by allowedProjectIds while passing harness-bound cross-project sessions", () => {
+  const allowed = new Set(["proj-ws2", "proj-ws1"]);
+
+  // 1) Unrelated audit project mentioning 58138 in title must NOT hijack weak title matching
+  const onlyAudit = [
+    {
+      id: "conv-audit",
+      metadata: { projectId: "proj-audit", tags: [] },
+      annotations: { title: "排查 58138 派发异常", archived: false },
+      state: { updateTime: "2026-12-25T06:40:00Z" },
+    },
+  ];
+  assert.equal(
+    pickTargetConversation("58138", onlyAudit, null, { allowedProjectIds: allowed, preferredProjectId: "proj-ws1" }),
+    null
+  );
+
+  // 2) Cross-project pf_ws1 conversation is matched and preferred over pf_ws2 on equal title tier
+  const multiWs = [
+    ...onlyAudit,
+    {
+      id: "conv-ws2-title",
+      metadata: { projectId: "proj-ws2", tags: [] },
+      annotations: { title: "[⚙️ 进行中] 58138 讨论", archived: false },
+      state: { updateTime: "2026-12-25T06:45:00Z" },
+    },
+    {
+      id: "conv-ws1-orig",
+      metadata: { projectId: "proj-ws1", tags: [] },
+      annotations: { title: "[🚀 待发版] 58138 到货质检场景", archived: false },
+      state: { updateTime: "2026-12-25T06:10:00Z" },
+    },
+  ];
+  const hitWs1 = pickTargetConversation("58138", multiWs, null, {
+    allowedProjectIds: allowed,
+    preferredProjectId: "proj-ws1",
+  });
+  assert.equal(hitWs1?.conversation?.id, "conv-ws1-orig");
+
+  // 3) Unconfigured future pf_ws3 session with strong .harness binding bypasses allowedProjectIds
+  const ws3ConvId = "conv-ws3-bound";
+  const harnessByHash = new Map([
+    [
+      hashAntigravitySession(ws3ConvId),
+      { task_id: "BBS-61111", bbs_num: "61111", workspace_dir: "/work/pf_ws3", mtime_ms: 5000 },
+    ],
+  ]);
+  const ws3Convs = [
+    {
+      id: ws3ConvId,
+      metadata: { projectId: "proj-ws3-unconfigured", tags: [] },
+      annotations: { title: "[⚙️ 进行中] 61111 新需求", archived: false },
+      state: { updateTime: "2026-12-25T06:50:00Z" },
+    },
+  ];
+  const hitWs3 = pickTargetConversation("61111", ws3Convs, null, {
+    harnessSessionByHash: harnessByHash,
+    allowedProjectIds: allowed,
+    preferredProjectId: "proj-ws2",
+  });
+  assert.equal(hitWs3?.conversation?.id, ws3ConvId);
+  assert.equal(hitWs3?.source, "harness_session");
 });
