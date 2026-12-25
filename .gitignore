@@ -6,3 +6,4 @@ __pycache__/
 .harvest-*.tmp
 .harvest_staged.json
 harvest_state.json
+pf_local_overrides.json
