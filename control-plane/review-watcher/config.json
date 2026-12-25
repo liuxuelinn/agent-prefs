@@ -36,7 +36,9 @@
   },
   "filter": {
     "reviewer_whitelist": [],
-    "ignore_senders": [],
+    "ignore_senders": [
+      "AI前沿资讯"
+    ],
     "review_keywords": [
       "审查",
       "初审",
