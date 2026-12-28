@@ -63,6 +63,7 @@ ALLOWED_DELETE_ROOTS = [
     HOME / "Work",
     HOME / ".npm" / "_cacache",
     HOME / ".gradle" / "caches",
+    HOME / ".cache" / "uv",
 ]
 
 # Updater leftover caches that are always safe to remove completely
@@ -70,6 +71,8 @@ UPDATER_LEFTOVER_DIRS = [
     HOME / "Library" / "Caches" / "dev.pencil.desktop.ShipIt",
     HOME / "Library" / "Caches" / "pen-updater",
     HOME / "Library" / "Caches" / "com.tencent.workbuddy.mac.BundleMigration",
+    HOME / "Library" / "Caches" / "@deepseek-aidsh-desktop-updater",
+    HOME / "Library" / "Caches" / "dsh-plugin-desktop-updater",
 ]
 
 # Pure build output directory names inside idle workspaces (never source code)
@@ -499,10 +502,23 @@ def run_cmd_safe(cmd: List[str], dry_run: bool, label: str) -> None:
 
 def run_l1(cfg: dict, dry_run: bool, stats: dict) -> None:
     log("=== L1: Daily Safe Cache & Leftover Cleanup ===")
-    # 1. App updater leftovers
+    # 1. App updater leftovers (explicit + auto-detected *-updater / *.ShipIt older than 3d)
+    seen_updaters = set()
     for d in UPDATER_LEFTOVER_DIRS:
         if d.exists():
+            seen_updaters.add(d.resolve())
             remove_path(d, dry_run, "updater leftover cache", stats)
+    caches_root = HOME / "Library" / "Caches"
+    if caches_root.exists():
+        for child in caches_root.iterdir():
+            if not child.is_dir() or child.is_symlink():
+                continue
+            if child.name.endswith("-updater") or child.name.endswith(".ShipIt"):
+                if child.resolve() in seen_updaters:
+                    continue
+                age = latest_mtime_days(child, max_depth=1)
+                if age >= 3:
+                    remove_path(child, dry_run, f"auto-detected updater cache {age:.0f}d", stats)
 
     # 2. Codex .tmp files older than 7 days
     codex_tmp = HOME / ".codex" / ".tmp"
@@ -572,6 +588,70 @@ def run_l1(cfg: dict, dry_run: bool, stats: dict) -> None:
         prune_main_repos(pruned_mains, dry_run)
         log(f"  [SUMMARY] Merged-to-master Codex worktrees (>{merged_days:.0f}d): {merged_count} matched")
 
+    # 7. Workspace .worktrees already merged into master (>merged_days, git-clean) or empty shells
+    ws_wt_merged = 0
+    ws_wt_empty = 0
+    ws_pruned_mains: List[Path] = []
+    ws_wt_roots: List[Path] = []
+    for root_str in cfg.get("workspace_roots", []):
+        root = Path(root_str)
+        if not root.exists():
+            continue
+        for ws in sorted(root.iterdir()):
+            wt_dir = ws / ".worktrees"
+            if wt_dir.is_dir() and not wt_dir.is_symlink():
+                ws_wt_roots.append(wt_dir)
+
+    if ws_wt_roots:
+        ws_all_mains: List[Path] = []
+        for wt_dir in ws_wt_roots:
+            for entry in wt_dir.iterdir():
+                if entry.is_dir() and not entry.is_symlink() and not entry.name.startswith("."):
+                    for m in collect_main_git_dirs(find_worktree_git_repos(entry)):
+                        if m not in ws_all_mains:
+                            ws_all_mains.append(m)
+        fetch_master_quietly(ws_all_mains, dry_run)
+
+        for wt_dir in ws_wt_roots:
+            ws_root = wt_dir.parent
+            harness_tasks_dir = ws_root / ".harness" / "tasks"
+            for entry in sorted(wt_dir.iterdir()):
+                if not entry.is_dir() or entry.is_symlink() or entry.name.startswith("."):
+                    continue
+                age = latest_mtime_days(entry, max_depth=2)
+                if age < merged_days:
+                    continue
+                # Safety guard: never delete a worktree belonging to an active Harness task
+                task_yaml = harness_tasks_dir / entry.name / "task.yaml"
+                if task_yaml.is_file():
+                    try:
+                        txt = task_yaml.read_text(encoding="utf-8", errors="ignore")
+                        m_st = re.search(r"(?m)^status:\s*['\"]?([A-Za-z0-9_-]+)['\"]?", txt)
+                        st_val = m_st.group(1).lower() if m_st else "active"
+                        if st_val not in {"completed", "closed", "done", "cancelled", "canceled", "archived"}:
+                            continue
+                    except Exception:
+                        continue
+                # Check if empty shell (no meaningful children besides .DS_Store)
+                meaningful = [c for c in entry.iterdir() if c.name != ".DS_Store"]
+                if not meaningful:
+                    remove_path(entry, dry_run, f"empty workspace worktree dir {age:.0f}d", stats)
+                    ws_wt_empty += 1
+                    continue
+                is_clean, clean_detail, git_dirs = check_worktree_clean(entry)
+                if not is_clean or not git_dirs:
+                    continue
+                is_merged, merge_detail = check_repos_merged_to_master(entry, git_dirs, merged_days)
+                if is_merged:
+                    mains = collect_main_git_dirs(git_dirs)
+                    remove_path(entry, dry_run, f"merged workspace worktree {age:.0f}d, {merge_detail}", stats)
+                    ws_wt_merged += 1
+                    for m in mains:
+                        if m not in ws_pruned_mains:
+                            ws_pruned_mains.append(m)
+        prune_main_repos(ws_pruned_mains, dry_run)
+        log(f"  [SUMMARY] Workspace .worktrees (>{merged_days:.0f}d): {ws_wt_merged} merged, {ws_wt_empty} empty shells")
+
 
 def run_l2(cfg: dict, dry_run: bool, stats: dict) -> None:
     log("=== L2: Low-Watermark Dev Artifact & Worktree Cleanup ===")
@@ -640,20 +720,60 @@ def run_l2(cfg: dict, dry_run: bool, stats: dict) -> None:
                         if ws_age >= nm_days:
                             remove_path(sub, dry_run, f"idle node_modules ({ws_age:.0f}d)", stats)
 
-    # 3. Old JetBrains / Chrome / Yarn / Codex caches
+    # 3. Old JetBrains / Yarn / Codex / toolchain caches
     cache_targets = [
         (HOME / "Library" / "Caches" / "JetBrains", "JetBrains cache"),
-        (HOME / "Library" / "Caches" / "Google" / "Chrome", "Chrome cache"),
         (HOME / "Library" / "Caches" / "Yarn", "Yarn cache"),
         (HOME / "Library" / "Caches" / "Codex", "Codex app cache"),
+        (HOME / "Library" / "Caches" / "node-gyp", "node-gyp cache"),
+        (HOME / "Library" / "Caches" / "typescript", "TypeScript cache"),
+        (HOME / "Library" / "Caches" / "electron", "Electron cache"),
+        (HOME / ".gradle" / "caches", "Gradle cache"),
     ]
     for base, label in cache_targets:
         if not base.exists():
             continue
         for child in base.iterdir():
+            if child.is_symlink():
+                continue
             age = latest_mtime_days(child, max_depth=1)
             if age >= cache_days and dir_size_bytes(child) >= 50 * 1024 * 1024:
                 remove_path(child, dry_run, f"{label} {age:.0f}d old", stats)
+
+    # 4. Rebuildable package-manager download caches (pip / uv / npm _cacache)
+    pip_cache = HOME / "Library" / "Caches" / "pip"
+    if pip_cache.exists() and dir_size_bytes(pip_cache) >= 100 * 1024 * 1024:
+        for child in pip_cache.iterdir():
+            if not child.is_symlink():
+                remove_path(child, dry_run, "pip download cache", stats)
+
+    uv_cache = HOME / ".cache" / "uv"
+    if uv_cache.exists() and dir_size_bytes(uv_cache) >= 200 * 1024 * 1024:
+        if shutil.which("uv"):
+            run_cmd_safe(["uv", "cache", "prune"], dry_run, "uv cache prune")
+        else:
+            for child in uv_cache.iterdir():
+                if not child.is_symlink():
+                    age = latest_mtime_days(child, max_depth=1)
+                    if age >= cache_days and dir_size_bytes(child) >= 50 * 1024 * 1024:
+                        remove_path(child, dry_run, f"uv cache {age:.0f}d old", stats)
+
+    npm_cache = HOME / ".npm" / "_cacache"
+    if npm_cache.exists() and dir_size_bytes(npm_cache) >= 300 * 1024 * 1024:
+        for child in npm_cache.iterdir():
+            if not child.is_symlink():
+                remove_path(child, dry_run, "npm _cacache download cache", stats)
+
+    # 5. Chrome pure web/code caches (never touches cookies, logins, bookmarks, or extensions)
+    chrome_cache_root = HOME / "Library" / "Caches" / "Google" / "Chrome"
+    if chrome_cache_root.exists():
+        for profile in chrome_cache_root.iterdir():
+            if not profile.is_dir() or profile.is_symlink():
+                continue
+            for sub_name in ("Cache", "Code Cache"):
+                sub = profile / sub_name
+                if sub.is_dir() and dir_size_bytes(sub) >= 200 * 1024 * 1024:
+                    remove_path(sub, dry_run, f"Chrome {profile.name}/{sub_name}", stats)
 
 
 def send_alert(free_gb: float, used_pct: float, dry_run: bool) -> None:
