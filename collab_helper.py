@@ -501,10 +501,13 @@ def cmd_log_correction(args):
     }
     source = (getattr(args, "source", "") or "").strip()
     evidence = (getattr(args, "evidence", "") or "").strip()
+    cue = (getattr(args, "cue", "") or "").strip()
     if source and source != "manual":
         entry["source"] = source
     if evidence:
         entry["evidence"] = evidence
+    if cue:
+        entry["cue"] = cue
     entry["id"] = make_correction_id(entry)
     promoted = False
     candidate_for_review = False
@@ -534,8 +537,14 @@ def cmd_log_correction(args):
         if not deduplicated and entry["scope"] != "once":
             if args.promote:
                 existing_md = pref_md.read_text(encoding="utf-8")
-                bullet = "- **[%s | %s]** %s（纠偏依据：%s）\n" % (
-                    entry["scope"], canonical, entry["principle"], entry["user_correction"]
+                suffix_parts = []
+                if cue:
+                    suffix_parts.append("触发：%s" % cue)
+                if entry["user_correction"]:
+                    suffix_parts.append("纠偏依据：%s" % entry["user_correction"])
+                suffix = ("（%s）" % "；".join(suffix_parts)) if suffix_parts else ""
+                bullet = "- **[%s | %s]** %s%s\n" % (
+                    entry["scope"], canonical, entry["principle"], suffix
                 )
                 if entry["principle"] not in existing_md:
                     with open(str(pref_md), "a", encoding="utf-8") as fh:
@@ -598,6 +607,51 @@ def cmd_resolve_correction(args):
         "promoted_to_preferences": promoted,
         "preferences_file": str(pref_md),
     }, indent=2, ensure_ascii=False))
+    return 0
+
+
+def _parse_preference_lines(md_text):
+    items = []
+    pat = re.compile(r"^\s*-\s+\*\*\[([^|\]]+)\|\s*([^\]]+)\]\*\*\s*(.+?)\s*$")
+    for line in md_text.splitlines():
+        m = pat.match(line)
+        if not m:
+            continue
+        scope = m.group(1).strip()
+        raw_domain = m.group(2).strip()
+        body = m.group(3).strip()
+        items.append({
+            "scope": scope,
+            "domain": raw_domain,
+            "canonical_domain": normalize_domain(raw_domain),
+            "text": body,
+            "line": line.strip(),
+        })
+    return items
+
+
+def cmd_prefs(args):
+    _, _, pref_md = _ensure_prefs_dir(args.prefs_dir)
+    md_text = pref_md.read_text(encoding="utf-8")
+    items = _parse_preference_lines(md_text)
+    if args.scope and args.scope != "all":
+        items = [x for x in items if x["scope"] == args.scope]
+    domains = []
+    if args.domain:
+        domains = [normalize_domain(d) for d in args.domain.split(",") if d.strip()]
+        domain_set = set(domains)
+        items = [x for x in items if x["canonical_domain"] in domain_set]
+    if args.format == "json":
+        print(json.dumps({
+            "ok": True,
+            "preferences_file": str(pref_md),
+            "filter_domains": domains,
+            "count": len(items),
+            "items": items,
+        }, indent=2, ensure_ascii=False))
+    else:
+        for x in items:
+            print(x["line"])
     return 0
 
 
@@ -689,8 +743,14 @@ def main(argv=None):
     p_log.add_argument("--principle", required=True, help="Reusable principle distilled from this correction")
     p_log.add_argument("--scope", choices=("global", "project", "once"), default="global")
     p_log.add_argument("--source", default="manual", help="Origin of correction (e.g. manual, auto_harvest)")
+    p_log.add_argument("--cue", default="", help="Optional trigger cue describing when this principle applies")
     p_log.add_argument("--evidence", default="", help="Optional source anchor (e.g. conv_id:step) for deduplication")
     p_log.add_argument("--promote", action="store_true", help="Immediately promote to learned_preferences.md")
+
+    p_prefs = sub.add_parser("prefs", help="Query promoted learned preferences by canonical domain")
+    p_prefs.add_argument("--domain", default="", help="Comma-separated domains to filter (e.g. ui,backend)")
+    p_prefs.add_argument("--scope", choices=("all", "global", "project"), default="all")
+    p_prefs.add_argument("--format", choices=("text", "json"), default="text")
 
     p_res = sub.add_parser("resolve-correction", help="Mark a correction as adopted/rewritten/rejected after 4-dim evaluation")
     p_res.add_argument("--id", required=True, help="Correction ID (from list-corrections or workflow_telemetry.py)")
@@ -723,6 +783,8 @@ def main(argv=None):
         return cmd_resolve_correction(args)
     if args.command == "list-corrections":
         return cmd_list_corrections(args)
+    if args.command == "prefs":
+        return cmd_prefs(args)
     if args.command == "playbook":
         return cmd_playbook(args)
     return 2
