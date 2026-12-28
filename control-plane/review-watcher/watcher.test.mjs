@@ -859,7 +859,7 @@ test("resolveRequiredRepos prioritizes MR declared_ends over stale task.yaml and
   });
   assert.deepEqual(r59449, ["pf-backend"]);
 
-  // Unmapped end fail-safe: must NOT be dropped silently
+  // Unmapped end fail-safe: must NOT be dropped silently when declaredEnds exceeds entryRepos
   const rUnmapped = resolveRequiredRepos({
     declaredEnds: ["批发后端", "神秘新终端"],
     entryRepos: ["pf-backend"],
@@ -867,6 +867,15 @@ test("resolveRequiredRepos prioritizes MR declared_ends over stale task.yaml and
     fallbackRepo: "pf-backend",
   });
   assert.deepEqual(rUnmapped, ["pf-backend", "unmapped:神秘新终端"]);
+
+  // Exact MR repos fallback: when entryRepos already covers all declared end counts (e.g. alias drift in MR title)
+  const rAliasCovered = resolveRequiredRepos({
+    declaredEnds: ["批发后端", "批发移动端", "批发管理后台"],
+    entryRepos: ["pf-backend", "senguo-pf-easy-mobile", "senguo-pf-manage-frontend"],
+    appRepoMap: map,
+    fallbackRepo: "pf-backend",
+  });
+  assert.deepEqual(rAliasCovered, ["pf-backend", "senguo-pf-easy-mobile", "senguo-pf-manage-frontend"]);
 
   // Fallback to entryRepos when MR title has no 【...】
   const rFallback = resolveRequiredRepos({
