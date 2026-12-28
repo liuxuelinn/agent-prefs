@@ -590,11 +590,17 @@ def cmd_resolve_correction(args):
         if args.promote and matched.get("scope") != "once" and args.status in ("adopted", "rewritten"):
             existing_md = pref_md.read_text(encoding="utf-8")
             principle_text = (args.note.strip() if args.status == "rewritten" and args.note else matched.get("principle", ""))
-            bullet = "- **[%s | %s]** %s（纠偏依据：%s）\n" % (
+            suffix_parts = []
+            if matched.get("cue"):
+                suffix_parts.append("触发：%s" % matched.get("cue"))
+            if matched.get("user_correction"):
+                suffix_parts.append("纠偏依据：%s" % matched.get("user_correction"))
+            suffix = ("（%s）" % "；".join(suffix_parts)) if suffix_parts else ""
+            bullet = "- **[%s | %s]** %s%s\n" % (
                 matched.get("scope", "global"),
                 matched.get("canonical_domain", "general"),
                 principle_text,
-                matched.get("user_correction", ""),
+                suffix,
             )
             if principle_text and principle_text not in existing_md:
                 with open(str(pref_md), "a", encoding="utf-8") as fh:
