@@ -37,6 +37,8 @@ import {
   handleCodeupEvent,
   loadState,
   saveStateAtomic,
+  getWorkspaceDirs,
+  ACTIVE_WATCH_STATUSES,
 } from "./watcher.mjs";
 
 const BASE_CONFIG = {
@@ -1421,4 +1423,24 @@ test("pickTargetConversation guards weak title matches by allowedProjectIds whil
   });
   assert.equal(hitWs3?.conversation?.id, ws3ConvId);
   assert.equal(hitWs3?.source, "harness_session");
+});
+
+
+test("getWorkspaceDirs discovers sibling pf_ws* workspaces and ACTIVE_WATCH_STATUSES is exported", async () => {
+  assert.ok(ACTIVE_WATCH_STATUSES instanceof Set);
+  assert.ok(ACTIVE_WATCH_STATUSES.has("waiting_review"));
+  const root = await mkdtemp(join(tmpdir(), "rw-ws-"));
+  try {
+    const ws1 = join(root, "pf_ws1");
+    const ws2 = join(root, "pf_ws2");
+    await mkdir(join(ws1, ".harness"), { recursive: true });
+    await mkdir(join(ws2, ".harness"), { recursive: true });
+    await writeFile(join(ws1, ".harness", "workspace.yaml"), "schema_version: 1\n", "utf8");
+    await writeFile(join(ws2, ".harness", "workspace.yaml"), "schema_version: 1\n", "utf8");
+    const dirs = getWorkspaceDirs({ workspace_dir: ws2 });
+    assert.ok(dirs.includes(ws2));
+    assert.ok(dirs.includes(ws1));
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
 });
