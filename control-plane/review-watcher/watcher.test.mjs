@@ -33,6 +33,7 @@ import {
   cmdCompleteBroadcast,
   cmdRegister,
   cmdRegisterSchemaApproval,
+  executeDispatchItem,
   handleOaApprovalEvent,
   pollPendingSchemaApprovals,
   buildSchemaApprovalPassedPrompt,
@@ -1796,5 +1797,138 @@ test("cmdRegisterSchemaApproval and pollPendingSchemaApprovals dispatch wakeup o
   assert.equal(evRes.action, "approved_dispatched");
   assert.equal(evDispatched.length, 1);
   assert.equal(evDispatched[0].intent, "schema_approval_passed");
+
+  // Native OA refusal event extracts rejection remark and dispatches schema_approval_rejected wakeup
+  await cmdRegisterSchemaApproval({
+    task: "BBS-59998",
+    instanceId: "INST-59998",
+    workspace: "/tmp/pf_ws2",
+    targetsJson: JSON.stringify([{ database: "senguopf", table: "goods", columns: ["bar"], indexes: [] }]),
+    statePath,
+    configPath: cfgPath,
+  });
+  const rejDispatched = [];
+  const rejRes = await handleOaApprovalEvent({
+    rawEvent: {
+      type: "user_oa_approval_instance_finished",
+      process_code: "PROC-65DA5009-9696-4169-9B61-874C092DDF79",
+      process_instance_id: "INST-59998",
+      status: "COMPLETED",
+      result: "refuse",
+    },
+    config: { bins: { dws: "dws" } },
+    statePath,
+    taskIndex: {},
+    runCmd: async () => ({
+      code: 0,
+      stdout: JSON.stringify({
+        result: {
+          status: "COMPLETED",
+          processInstanceResult: "refuse",
+          operationRecords: [{ result: "REFUSE", remark: "大表加字段需改为停服窗口执行" }],
+        },
+      }),
+      stderr: "",
+    }),
+    dispatchFn: async (item) => rejDispatched.push(item),
+  });
+  assert.equal(rejRes.handled, true);
+  assert.equal(rejRes.action, "refused");
+  assert.equal(rejRes.reject_reason, "大表加字段需改为停服窗口执行");
+  assert.equal(rejDispatched.length, 1);
+  assert.equal(rejDispatched[0].intent, "schema_approval_rejected");
+  assert.equal(rejDispatched[0].reject_reason, "大表加字段需改为停服窗口执行");
+
+  // Real executeDispatchItem path (without messages array) must NOT throw TypeError when ConversationService is unavailable -> queues cleanly
+  const prevAddr = process.env.ANTIGRAVITY_LS_ADDRESS;
+  const prevTok = process.env.ANTIGRAVITY_CSRF_TOKEN;
+  delete process.env.ANTIGRAVITY_LS_ADDRESS;
+  delete process.env.ANTIGRAVITY_CSRF_TOKEN;
+  try {
+    const q1 = await executeDispatchItem(
+      {
+        task_id: "BBS-58488",
+        intent: "schema_approval_passed",
+        instance_id: "INST-58488",
+        targets: [],
+        workspace_dir: "/tmp/pf_ws2",
+      },
+      { config: { bins: { dws: "dws" } }, statePath, taskIndex: { byBbsNum: new Map() } }
+    );
+    assert.equal(q1.status, "queued");
+    // Second call exercises existing.messages merge path without throwing
+    const q2 = await executeDispatchItem(
+      {
+        task_id: "BBS-58488",
+        intent: "schema_approval_passed",
+        instance_id: "INST-58488",
+        targets: [],
+        workspace_dir: "/tmp/pf_ws2",
+      },
+      { config: { bins: { dws: "dws" } }, statePath, taskIndex: { byBbsNum: new Map() } }
+    );
+    assert.equal(q2.status, "queued");
+  } finally {
+    if (prevAddr !== undefined) process.env.ANTIGRAVITY_LS_ADDRESS = prevAddr;
+    if (prevTok !== undefined) process.env.ANTIGRAVITY_CSRF_TOKEN = prevTok;
+  }
+
+  // Indeterminate finished event (empty result + detail fails) stays pending rather than approving
+  await cmdRegisterSchemaApproval({
+    task: "BBS-59997",
+    instanceId: "INST-59997",
+    workspace: "/tmp/pf_ws2",
+    targetsJson: JSON.stringify([{ database: "senguopf", table: "goods", columns: ["baz"], indexes: [] }]),
+    statePath,
+    configPath: cfgPath,
+  });
+  const indetRes = await handleOaApprovalEvent({
+    rawEvent: {
+      type: "user_oa_approval_instance_finished",
+      process_instance_id: "INST-59997",
+      status: "COMPLETED",
+      result: "",
+    },
+    config: { bins: { dws: "dws" } },
+    statePath,
+    taskIndex: {},
+    runCmd: async () => ({ code: 1, stdout: "", stderr: "timeout" }),
+    dispatchFn: async () => { throw new Error("must not dispatch indeterminate approval"); },
+  });
+  assert.equal(indetRes.handled, false);
+  assert.equal(indetRes.indeterminate, true);
+
+  // pollPendingSchemaApprovals catches runCmd rejections without aborting remaining entries
+  await cmdRegisterSchemaApproval({
+    task: "BBS-59996",
+    instanceId: "INST-59996",
+    workspace: "/tmp/pf_ws2",
+    targetsJson: JSON.stringify([{ database: "senguopf", table: "goods", columns: ["qux"], indexes: [] }]),
+    statePath,
+    configPath: cfgPath,
+  });
+  const pollThrowDispatched = [];
+  const pollThrowRes = await pollPendingSchemaApprovals({
+    config: { bins: { dws: "dws" } },
+    statePath,
+    taskIndex: {},
+    runCmd: async (_bin, args) => {
+      if (args.includes("INST-59997")) throw new Error("timeout");
+      return { code: 0, stdout: JSON.stringify({ result: { status: "COMPLETED", processInstanceResult: "agree" } }), stderr: "" };
+    },
+    dispatchFn: async (item) => pollThrowDispatched.push(item),
+  });
+  assert.equal(pollThrowRes.approved, 1);
+  assert.equal(pollThrowDispatched[0].task_id, "BBS-59996");
+
+  // pickTargetConversation honors schemaApprovalTask.antigravity_conversation_id pinning
+  const pinnedPick = pickTargetConversation(
+    "59996",
+    [{ id: "conv-schema-pin", annotations: { title: "unrelated" }, state: {} }],
+    null,
+    { schemaApprovalTask: { antigravity_conversation_id: "conv-schema-pin" } }
+  );
+  assert.equal(pinnedPick?.conversation?.id, "conv-schema-pin");
+
   await rm(dir, { recursive: true, force: true });
 });

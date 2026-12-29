@@ -113,7 +113,7 @@ export async function loadConfig(configPath = DEFAULT_CONFIG_PATH) {
       sg: "/Users/edy/.nvm/versions/node/v24.14.0/bin/sg",
       ...(raw.bins || {}),
     },
-    listen: { direct_all: true, at_me: true, extra_group_ids: [], ...(raw.listen || {}) },
+    listen: { direct_all: true, at_me: true, oa_approval: true, extra_group_ids: [], ...(raw.listen || {}) },
     filter: {
       reviewer_whitelist: [],
       ignore_senders: [],

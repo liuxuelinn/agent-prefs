@@ -290,6 +290,7 @@ export function pickTargetConversation(
   {
     watchedTask = null,
     releaseTask = null,
+    schemaApprovalTask = null,
     harnessSessionByHash = null,
     allowedProjectIds = null,
     preferredProjectId = "",
@@ -299,7 +300,10 @@ export function pickTargetConversation(
   if (!num) return null;
 
   const pinnedId = String(
-    watchedTask?.antigravity_conversation_id || releaseTask?.antigravity_conversation_id || ""
+    watchedTask?.antigravity_conversation_id ||
+      releaseTask?.antigravity_conversation_id ||
+      schemaApprovalTask?.antigravity_conversation_id ||
+      ""
   ).trim();
   const pinnedAtMs = Date.parse(watchedTask?.registered_conv_at || "") || 0;
   const dispatchedId = String(dispatcherState?.dispatched?.[num]?.conversation_id || "").trim();
@@ -544,6 +548,7 @@ export function pickConversationWithRoutingContext(bbsNum, conversations, routin
   return pickTargetConversation(bbsNum, conversations, routingCtx?.dispatcherState || null, {
     watchedTask: taskId ? st?.watched_tasks?.[taskId] || null : null,
     releaseTask: taskId ? st?.release_tracking?.[taskId] || null : null,
+    schemaApprovalTask: taskId ? st?.pending_schema_approvals?.[taskId] || null : null,
     harnessSessionByHash: routingCtx?.harnessSessionByHash || null,
     allowedProjectIds,
     preferredProjectId,
@@ -662,6 +667,32 @@ export function shouldSkipPostDeployDispatch({ taskId, item, state, targetConv =
     return { skip: true, reason: "conversation_already_done" };
   }
   return { skip: false, reason: "" };
+}
+
+export function buildSchemaApprovalRejectedPrompt({
+  taskId,
+  entry,
+  instanceId = "",
+  isTerminated = false,
+  rejectReason = "",
+  workspaceDir = "",
+}) {
+  const ws = workspaceDir || entry?.workspace_dir || "";
+  const actionLabel = isTerminated ? "已撤销/终止" : "已被拒绝";
+  return [
+    `【系统自动唤醒：数据变更申请${actionLabel}】`,
+    `- 任务：${taskId}${entry?.task_name ? ` ${entry.task_name}` : ""}`,
+    `- 审批单号：\`${instanceId}\``,
+    ws ? `- 工作空间：\`${ws}\`` : "",
+    rejectReason ? `- 审批意见/拒绝原因：${rejectReason}` : "- 审批意见/拒绝原因：（审批单未附文字备注，可查看钉钉审批详情）",
+    "",
+    "请按以下规则处理：",
+    "1. **保持所有相关 MR 为 WIP（UNDER_DEV）不变**，严禁去除 WIP；",
+    "2. 将对话状态切为 `[🤔 待拍板]`（`collab_helper.py set-status decide`）；",
+    "3. 结合上述拒绝原因分析需要调整的 DDL/索引/表结构或代码方案，给出推荐调整方案与新版 SQL 预览，**经用户确认后再执行** `post_delivery_check.mjs --submit-schema-approval` 重新发起审批。",
+  ]
+    .filter((line) => line !== "")
+    .join("\n");
 }
 
 export function buildSchemaApprovalPassedPrompt({

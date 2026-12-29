@@ -150,6 +150,13 @@ async function cmdDaemon(args) {
   const handleEvent = async (rawEvent) => {
     const rawType = String(rawEvent?.type || "");
     if (rawType === "user_oa_approval_instance_finished" || rawType === "user_oa_approval_instance_terminated") {
+      const instId = String(rawEvent?.process_instance_id || "").trim();
+      if (!instId) return;
+      const preState = await loadState(args.statePath);
+      const hasMatch = Object.values(preState.pending_schema_approvals || {}).some(
+        (e) => e && e.status === "pending" && e.instance_id === instId
+      );
+      if (!hasMatch) return;
       const taskIndex = await buildTaskIndex(getWorkspaceDirs(config));
       await handleOaApprovalEvent({ rawEvent, config, statePath: args.statePath, taskIndex });
       return;
@@ -373,6 +380,18 @@ async function cmdDaemon(args) {
             onEvent: handleEvent,
           }).catch((err) => logWarn("Catch-up error", { error: err?.message }));
 
+          if (label === "primary") {
+            loadState(args.statePath)
+              .then((s) => {
+                const hasPending = Object.values(s.pending_schema_approvals || {}).some((e) => e?.status === "pending");
+                if (!hasPending) return null;
+                return buildTaskIndex(getWorkspaceDirs(config)).then((taskIndex) =>
+                  pollPendingSchemaApprovals({ config, statePath: args.statePath, taskIndex })
+                );
+              })
+              .catch((err) => logWarn("Ready schema approval catch-up error", { error: err?.message }));
+          }
+
           if (config.stream_health?.enabled !== false && configuredEventKeys.length > 0) {
             if (postReadyHealthTimer) clearTimeout(postReadyHealthTimer);
             const rawDelay = Number(config.stream_health?.post_ready_delay_ms);
@@ -479,8 +498,14 @@ async function cmdDaemon(args) {
       runCatchup({ config, statePath: args.statePath, reason: "wake_jump", onEvent: handleEvent }).catch(
         (err) => logWarn("Wake catch-up error", { error: err?.message })
       );
-      buildTaskIndex(getWorkspaceDirs(config))
-        .then((taskIndex) => pollPendingSchemaApprovals({ config, statePath: args.statePath, taskIndex }))
+      loadState(args.statePath)
+        .then((s) => {
+          const hasPending = Object.values(s.pending_schema_approvals || {}).some((e) => e?.status === "pending");
+          if (!hasPending) return null;
+          return buildTaskIndex(getWorkspaceDirs(config)).then((taskIndex) =>
+            pollPendingSchemaApprovals({ config, statePath: args.statePath, taskIndex })
+          );
+        })
         .catch((err) => logWarn("Wake schema approval catch-up error", { error: err?.message }));
     }
   }, Number(config.heartbeat_ms || 15_000));
@@ -654,10 +679,21 @@ export async function cmdRegisterSchemaApproval(args) {
   );
   let targets = [];
   if (args.targetsJson) {
+    let parsed;
     try {
-      const parsed = JSON.parse(args.targetsJson);
-      if (Array.isArray(parsed)) targets = parsed;
-    } catch {}
+      parsed = JSON.parse(args.targetsJson);
+    } catch (err) {
+      throw new Error(`Invalid --targets-json: ${err?.message || err}`);
+    }
+    if (!Array.isArray(parsed)) {
+      throw new Error("--targets-json must be a JSON array");
+    }
+    for (const item of parsed) {
+      if (!item || typeof item !== "object" || typeof item.table !== "string" || !item.table.trim()) {
+        throw new Error("--targets-json elements must be objects with a non-empty string 'table' field");
+      }
+    }
+    targets = parsed;
   }
 
   return withStateLock(args.statePath, async () => {
@@ -674,12 +710,10 @@ export async function cmdRegisterSchemaApproval(args) {
       registered_at: prev.instance_id === instanceId && prev.registered_at ? prev.registered_at : ts,
       updated_at: ts,
     };
-    if (callerAgConvId) {
-      const prevWatch = state.watched_tasks[taskId] || { task_id: taskId, mr_refs: [], auto_fix_round: 0 };
-      prevWatch.antigravity_conversation_id = callerAgConvId;
-      prevWatch.registered_conv_at = ts;
-      prevWatch.updated_at = ts;
-      state.watched_tasks[taskId] = prevWatch;
+    if (callerAgConvId && state.watched_tasks[taskId]) {
+      state.watched_tasks[taskId].antigravity_conversation_id = callerAgConvId;
+      state.watched_tasks[taskId].registered_conv_at = ts;
+      state.watched_tasks[taskId].updated_at = ts;
     }
     await saveStateAtomic(state, args.statePath);
     return { ok: true, schema_approval: state.pending_schema_approvals[taskId] };
