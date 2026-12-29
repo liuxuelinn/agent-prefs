@@ -779,7 +779,7 @@ export function buildPostDeployPrompt({
     "### 执行步骤（严格遵循 `~/.agents/skills/post-deploy-verify/SKILL.md`）",
     "1. 先读取 `~/.agents/skills/post-deploy-verify/SKILL.md` 并按其标准流程执行；",
     "2. 核对方案文档与 MR 描述是否存在「上线后手工操作」，若有则置顶标红提醒；",
-    "3. 在上述白名单 `shop_id` 内执行正式服完整验收（读写闭环 + 正式服日志检查），结果落盘任务目录 `线上验收记录.md`；如遇登录态/验证码/真机限制，列出最小缺口清单；",
+    "3. 在上述白名单 `shop_id` 内打开任务目录 `线上验收清单.md`（对照最终 MR diff 补齐待验收期调整项），逐条执行正式服读写闭环、真实页面截图与日志核查并原地勾选 `- [x]`（硬阻塞标 `- [!]`；存量老任务无此文件时兼容回退 `线上验收记录.md`）；",
     "4. 复用（或按需修正重跑）`bbs_online_broadcast.mjs prepare` 确认卡，将【上线手工操作提醒 + 线上验收结论 + 播报确认卡】一次性呈现给用户；",
     "5. **严禁自动执行 `publish --yes`**；必须等用户明确回复「确认播报」后，再执行 `publish --yes`（脚本会自动将标题切 `[✅ 已完成]`）并提示回收 worktree。",
   ].join("\n");
