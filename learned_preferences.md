@@ -15,3 +15,4 @@
 - **[global | general]** 子代理防泄漏纪律：① 多轮审查/实现换轮或覆盖旧任务时，若上一轮同角色子代理仍处于 `running/waiting_for_dependents`，立即 `manage_subagents(kill)` 回收；② 切到待拍板/待验收/已完成交棒给用户前，必做一次 `manage_subagents(list)` 与 `manage_task(list)` 巡检，清理所有非 `browser` 的残留挂起子代理与临时后台任务（`idle` 状态的 `browser` 保留）（触发：换轮派发子代理或交棒给用户前）
 - **[project | general]** 在途任务与自动派发槽位统一以存在本地任务目录（`.harness/tasks`、`docs`、`.worktrees`）且代码尚未合入 `origin/master` 为准（运行态初始化中会话除外）；任务看板默认按 `[待验收/待拍板/待发版与进行中]` 三段式连续编号单行列表展示（触发：统计在途任务槽位或输出任务看板）
 - **[project | pf]** 批发业务 S1 方案定界默认原则：① 已有手机端（`senguo-pf-easy-mobile`）入口的高频财务能力，新特性默认优先评估与 PC 后台双端同步支持；② 新功能与新导出改造默认仅面向新货品模式店铺（`goods_catalogue==1`），不扩大影响老货品模式店铺（触发：批发需求分析与 S1 方案范围定界）
+- **[global | general]** Chrome 136+ 每次新建 CDP 连接都会弹出 Allow remote debugging 确认框；已有常驻 chrome-devtools MCP 连接时禁止反复调用 cdp_screenshot.mjs，优先复用已授权会话或最少次数截图（纠偏依据：不要反复调用 cdp_screenshot.mjs 触发 Chrome 136+ 的 Allow remote debugging 授权弹窗）

@@ -1236,7 +1236,15 @@ def _cmd_start_frontend_locked(args: argparse.Namespace) -> int:
     if port:
         env["PORT"] = str(port)
 
-    default_node = "v16.20.2" if framework in ("cra-rewired", "vue-cli") else ("v24.14.0" if framework == "vite" else "")
+    repo_kind_for_node = detect_repo_proxy_kind(target)
+    if repo_kind_for_node == "senguo-pf-micro-front" and resolve_node_bin("v14.21.3"):
+        default_node = "v14.21.3"
+    elif framework in ("cra-rewired", "vue-cli"):
+        default_node = "v16.20.2"
+    elif framework == "vite":
+        default_node = "v24.14.0"
+    else:
+        default_node = ""
     node_bin = resolve_node_bin(args.node_version or default_node)
     if node_bin:
         env["PATH"] = f"{node_bin}:{env.get('PATH', '')}"
