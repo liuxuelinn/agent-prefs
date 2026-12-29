@@ -32,6 +32,10 @@ import {
   partitionDeployTargets,
   cmdCompleteBroadcast,
   cmdRegister,
+  cmdRegisterSchemaApproval,
+  handleOaApprovalEvent,
+  pollPendingSchemaApprovals,
+  buildSchemaApprovalPassedPrompt,
   resolveReviewerIdentity,
   isReleaseReadyForPostDeploy,
   handleCodeupEvent,
@@ -1700,4 +1704,97 @@ test("parseDwsEventControlLine parses single-event ready, multi-event subscripti
     { type: "subscription_stopped", subscribeId: "subId-2" }
   );
   assert.equal(parseDwsEventControlLine("[event] transport {\"state\":\"idle\"}"), null);
+});
+
+test("cmdRegisterSchemaApproval and pollPendingSchemaApprovals dispatch wakeup once OA reaches COMPLETED+agree", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "rw-schema-"));
+  const statePath = join(dir, "state.json");
+  const cfgPath = join(dir, "config.json");
+  await writeFile(cfgPath, JSON.stringify({ bins: { dws: "dws" } }), "utf8");
+
+  const reg = await cmdRegisterSchemaApproval({
+    task: "BBS-58488",
+    instanceId: "INST-58488",
+    workspace: "/tmp/pf_ws2",
+    targetsJson: JSON.stringify([{ database: "senguopf", table: "storage_allocate_goods", columns: ["unit_type_no"], indexes: [] }]),
+    statePath,
+    configPath: cfgPath,
+  });
+  assert.equal(reg.ok, true);
+  assert.equal(reg.schema_approval.status, "pending");
+
+  const dispatched = [];
+  // 1) Still RUNNING -> no dispatch
+  const r1 = await pollPendingSchemaApprovals({
+    config: { bins: { dws: "dws" } },
+    statePath,
+    taskIndex: {},
+    runCmd: async () => ({ code: 0, stdout: JSON.stringify({ result: { status: "RUNNING", processInstanceResult: "" } }), stderr: "" }),
+    dispatchFn: async (item) => dispatched.push(item),
+  });
+  assert.equal(r1.checked, 1);
+  assert.equal(r1.approved, 0);
+  assert.equal(dispatched.length, 0);
+
+  // 2) COMPLETED + agree -> dispatches once and transitions to approved_dispatched
+  const r2 = await pollPendingSchemaApprovals({
+    config: { bins: { dws: "dws" } },
+    statePath,
+    taskIndex: {},
+    runCmd: async () => ({ code: 0, stdout: JSON.stringify({ result: { status: "COMPLETED", processInstanceResult: "agree" } }), stderr: "" }),
+    dispatchFn: async (item) => dispatched.push(item),
+  });
+  assert.equal(r2.approved, 1);
+  assert.equal(dispatched.length, 1);
+  assert.equal(dispatched[0].intent, "schema_approval_passed");
+  assert.equal(dispatched[0].instance_id, "INST-58488");
+
+  // 3) Next poll -> 0 pending, no duplicate dispatch
+  const r3 = await pollPendingSchemaApprovals({
+    config: { bins: { dws: "dws" } },
+    statePath,
+    taskIndex: {},
+    runCmd: async () => { throw new Error("should not call dws when no pending entries"); },
+    dispatchFn: async (item) => dispatched.push(item),
+  });
+  assert.equal(r3.checked, 0);
+
+  const prompt = buildSchemaApprovalPassedPrompt({
+    taskId: "BBS-58488",
+    entry: { task_name: "调拨单支持选择二级单位" },
+    instanceId: "INST-58488",
+    targets: [{ database: "senguopf", table: "storage_allocate_goods", columns: ["unit_type_no"], indexes: [] }],
+    workspaceDir: "/tmp/pf_ws2",
+  });
+  assert.ok(prompt.includes("migrated-settings_mysql-senguopf-prod"));
+  assert.ok(prompt.includes("--schema-db-verified"));
+
+  // Native real-time OA event path (handleOaApprovalEvent)
+  await cmdRegisterSchemaApproval({
+    task: "BBS-59999",
+    instanceId: "INST-59999",
+    workspace: "/tmp/pf_ws2",
+    targetsJson: JSON.stringify([{ database: "senguopf", table: "goods", columns: ["foo"], indexes: [] }]),
+    statePath,
+    configPath: cfgPath,
+  });
+  const evDispatched = [];
+  const evRes = await handleOaApprovalEvent({
+    rawEvent: {
+      type: "user_oa_approval_instance_finished",
+      process_code: "PROC-65DA5009-9696-4169-9B61-874C092DDF79",
+      process_instance_id: "INST-59999",
+      status: "COMPLETED",
+      result: "agree",
+    },
+    config: { bins: { dws: "dws" } },
+    statePath,
+    taskIndex: {},
+    dispatchFn: async (item) => evDispatched.push(item),
+  });
+  assert.equal(evRes.handled, true);
+  assert.equal(evRes.action, "approved_dispatched");
+  assert.equal(evDispatched.length, 1);
+  assert.equal(evDispatched[0].intent, "schema_approval_passed");
+  await rm(dir, { recursive: true, force: true });
 });

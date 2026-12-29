@@ -140,7 +140,7 @@
       "master"
     ],
     "ignore_other_notifications": true,
-    "merged_suffix": "（已合并）",
+    "merged_suffix": "",
     "manual_release_repos": [
       "cg-helper-wxapp",
       "pf-owner-wxapp",

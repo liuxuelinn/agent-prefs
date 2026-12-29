@@ -26,6 +26,7 @@ import {
 import {
   buildExecEnv,
   buildPostDeployPrompt,
+  buildSchemaApprovalPassedPrompt,
   buildTriggerPrompt,
   callConversationService,
   evaluateDispatchGuard,
@@ -234,6 +235,14 @@ export async function executeDispatchItem(item, { config, statePath, taskIndex }
           prepareResult: item.prepare_result || null,
           prodTestShops: item.prod_test_shops || null,
         })
+      : intent === "schema_approval_passed"
+      ? buildSchemaApprovalPassedPrompt({
+          taskId,
+          entry,
+          instanceId: item.instance_id || "",
+          targets: item.targets || [],
+          workspaceDir: item.workspace_dir || entry?.workspace_dir || "",
+        })
       : buildTriggerPrompt({
           taskId,
           entry,
@@ -261,12 +270,21 @@ export async function executeDispatchItem(item, { config, statePath, taskIndex }
       const fallbackTitle =
         intent === "post_deploy_verify"
           ? `[📣 待播报] ${taskId} 上线验收与播报准备`
+          : intent === "schema_approval_passed"
+          ? `[🧪 待验收] ${taskId} 数据变更核验与提审`
           : `[${reservation.isCircuitBreak ? "🤔 待拍板" : "⚙️ 进行中"}] ${taskId} 审查意见处理`;
       const created = await callConversationService("CreateConversation", {
         projectId: liveRes.fallbackProjectId || config.project_id || undefined,
         title: fallbackTitle,
         model: config?.dispatch?.fallback_model || "pro",
-        tags: [intent === "post_deploy_verify" ? "post-deploy-auto" : "review-auto", ...(bbsNum ? [`bbs:${bbsNum}`] : [])],
+        tags: [
+          intent === "post_deploy_verify"
+            ? "post-deploy-auto"
+            : intent === "schema_approval_passed"
+            ? "schema-approval-auto"
+            : "review-auto",
+          ...(bbsNum ? [`bbs:${bbsNum}`] : []),
+        ],
         prompt: [{ text: prompt }],
       });
       dispatchedConvId = created?.conversation?.id || null;
@@ -1390,4 +1408,182 @@ export function createStreamHealthGuard({
     getState: () => ({ consecutiveUnhealthy, lastHealAtMs, inFlight }),
   };
 }
+
+// ============================================================================
+// Native OA Approval Event Handler + Wake Catch-up
+// ============================================================================
+
+const SCHEMA_APPROVAL_PROCESS_CODE = "PROC-65DA5009-9696-4169-9B61-874C092DDF79";
+
+export async function handleOaApprovalEvent({
+  rawEvent,
+  config,
+  statePath = DEFAULT_STATE_PATH,
+  taskIndex,
+  dispatchFn = executeDispatchItem,
+} = {}) {
+  const evType = String(rawEvent?.type || "");
+  if (evType !== "user_oa_approval_instance_finished" && evType !== "user_oa_approval_instance_terminated") {
+    return { handled: false };
+  }
+  const instanceId = String(rawEvent?.process_instance_id || "").trim();
+  const processCode = String(rawEvent?.process_code || "").trim();
+  if (!instanceId) return { handled: false };
+  if (processCode && processCode !== SCHEMA_APPROVAL_PROCESS_CODE) return { handled: false };
+
+  const preState = await loadState(statePath);
+  const matched = Object.values(preState.pending_schema_approvals || {}).find(
+    (e) => e && e.status === "pending" && e.instance_id === instanceId
+  );
+  if (!matched) return { handled: false };
+
+  const result = String(rawEvent?.result || "").toLowerCase();
+  const status = String(rawEvent?.status || "").toUpperCase();
+  const isApproved = evType === "user_oa_approval_instance_finished" && (result === "agree" || (!result && status === "COMPLETED"));
+  const isTerminated = evType === "user_oa_approval_instance_terminated" || status === "TERMINATED";
+
+  if (isApproved) {
+    let shouldDispatch = false;
+    await withStateLock(statePath, async () => {
+      const s = await loadState(statePath);
+      const cur = s.pending_schema_approvals?.[matched.task_id];
+      if (!cur || cur.status !== "pending" || cur.instance_id !== instanceId) return;
+      cur.status = "approved_dispatched";
+      cur.approved_at = nowIso();
+      cur.updated_at = cur.approved_at;
+      await saveStateAtomic(s, statePath);
+      shouldDispatch = true;
+    });
+    if (shouldDispatch) {
+      logInfo("OA approval finished event received; dispatching DB verify + auto-submit wakeup", {
+        taskId: matched.task_id,
+        instanceId,
+      });
+      await dispatchFn(
+        {
+          task_id: matched.task_id,
+          intent: "schema_approval_passed",
+          instance_id: instanceId,
+          targets: Array.isArray(matched.targets) ? matched.targets : [],
+          workspace_dir: matched.workspace_dir || "",
+          enqueued_at: nowIso(),
+        },
+        { config, statePath, taskIndex }
+      );
+      return { handled: true, action: "approved_dispatched", task_id: matched.task_id };
+    }
+    return { handled: true, action: "already_dispatched", task_id: matched.task_id };
+  }
+
+  await withStateLock(statePath, async () => {
+    const s = await loadState(statePath);
+    const cur = s.pending_schema_approvals?.[matched.task_id];
+    if (!cur || cur.instance_id !== instanceId) return;
+    cur.status = isTerminated ? "terminated" : "refused";
+    cur.updated_at = nowIso();
+    await saveStateAtomic(s, statePath);
+  });
+  await sendSelfDm({
+    text: `[数据变更审批] ${matched.task_id} 的数据变更申请 (${instanceId}) 已${isTerminated ? "撤销/终止" : "被拒绝"}，MR 保持 WIP 不变，请检查后处理。`,
+    config,
+  }).catch(() => {});
+  return { handled: true, action: isTerminated ? "terminated" : "refused", task_id: matched.task_id };
+}
+
+export async function pollPendingSchemaApprovals({
+  config,
+  statePath = DEFAULT_STATE_PATH,
+  taskIndex,
+  runCmd = runCommandSafe,
+  dispatchFn = executeDispatchItem,
+} = {}) {
+  const preState = await loadState(statePath);
+  const pendingEntries = Object.values(preState.pending_schema_approvals || {}).filter(
+    (e) => e && e.status === "pending" && e.instance_id && e.task_id
+  );
+  if (pendingEntries.length === 0) return { checked: 0, approved: 0, rejected: 0 };
+
+  const dwsBin = config?.bins?.dws || "dws";
+  const env = buildExecEnv(config);
+  let approved = 0;
+  let rejected = 0;
+
+  for (const item of pendingEntries) {
+    const res = await runCmd(dwsBin, ["oa", "approval", "detail", "--instance-id", String(item.instance_id)], {
+      env,
+      timeoutMs: 20_000,
+    });
+    if (res.code !== 0) {
+      logWarn("Failed polling schema approval detail", {
+        taskId: item.task_id,
+        instanceId: item.instance_id,
+        error: (res.stderr || res.stdout || "").slice(0, 200),
+      });
+      continue;
+    }
+    let parsed = null;
+    try {
+      parsed = JSON.parse(res.stdout);
+    } catch {
+      continue;
+    }
+    const detail = parsed?.result;
+    const status = String(detail?.status || "").toUpperCase();
+    const result = String(detail?.processInstanceResult || "").toLowerCase();
+
+    if (status === "COMPLETED" && result === "agree") {
+      let shouldDispatch = false;
+      await withStateLock(statePath, async () => {
+        const s = await loadState(statePath);
+        const cur = s.pending_schema_approvals?.[item.task_id];
+        if (!cur || cur.status !== "pending" || cur.instance_id !== item.instance_id) return;
+        cur.status = "approved_dispatched";
+        cur.approved_at = nowIso();
+        cur.updated_at = cur.approved_at;
+        await saveStateAtomic(s, statePath);
+        shouldDispatch = true;
+      });
+      if (shouldDispatch) {
+        approved += 1;
+        logInfo("Schema approval completed & agreed; dispatching DB verify + auto-submit wakeup", {
+          taskId: item.task_id,
+          instanceId: item.instance_id,
+        });
+        await dispatchFn(
+          {
+            task_id: item.task_id,
+            intent: "schema_approval_passed",
+            instance_id: item.instance_id,
+            targets: Array.isArray(item.targets) ? item.targets : [],
+            workspace_dir: item.workspace_dir || "",
+            enqueued_at: nowIso(),
+          },
+          { config, statePath, taskIndex }
+        ).catch((err) => {
+          logErr("Failed dispatching schema_approval_passed", {
+            taskId: item.task_id,
+            error: err?.message || String(err),
+          });
+        });
+      }
+    } else if (status === "TERMINATED" || (status === "COMPLETED" && result === "refuse")) {
+      rejected += 1;
+      await withStateLock(statePath, async () => {
+        const s = await loadState(statePath);
+        const cur = s.pending_schema_approvals?.[item.task_id];
+        if (!cur || cur.instance_id !== item.instance_id) return;
+        cur.status = status === "TERMINATED" ? "terminated" : "refused";
+        cur.updated_at = nowIso();
+        await saveStateAtomic(s, statePath);
+      });
+      await sendSelfDm({
+        text: `[数据变更审批] ${item.task_id} 的数据变更申请 (${item.instance_id}) 已${status === "TERMINATED" ? "撤销/终止" : "被拒绝"}，MR 保持 WIP 不变，请检查后处理。`,
+        config,
+      }).catch(() => {});
+    }
+  }
+
+  return { checked: pendingEntries.length, approved, rejected };
+}
+
 

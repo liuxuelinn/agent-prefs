@@ -664,6 +664,42 @@ export function shouldSkipPostDeployDispatch({ taskId, item, state, targetConv =
   return { skip: false, reason: "" };
 }
 
+export function buildSchemaApprovalPassedPrompt({
+  taskId,
+  entry,
+  instanceId = "",
+  targets = [],
+  workspaceDir = "",
+}) {
+  const ws = workspaceDir || entry?.workspace_dir || "";
+  const targetLines = (Array.isArray(targets) ? targets : [])
+    .map((t) => {
+      const db = t.database || "senguopf";
+      const cols = Array.isArray(t.columns) && t.columns.length > 0 ? `字段: ${t.columns.join(", ")}` : "";
+      const idxs = Array.isArray(t.indexes) && t.indexes.length > 0 ? `索引: ${t.indexes.join(", ")}` : "";
+      const warn = t.has_unverifiable_ops ? "（含 MODIFY/DROP 等变更，需核对具体类型/定义）" : "";
+      return `- \`${db}.${t.table}\`：${[cols, idxs].filter(Boolean).join("；") || "见审批 SQL"}${warn}`;
+    })
+    .join("\n");
+
+  return [
+    `【系统自动唤醒：数据变更申请已审批通过】`,
+    `- 任务：${taskId}${entry?.task_name ? ` ${entry.task_name}` : ""}`,
+    `- 审批单号：\`${instanceId}\`（钉钉 OA 状态：\`COMPLETED / agree\`）`,
+    ws ? `- 工作空间：\`${ws}\`` : "",
+    targetLines ? `- 待核验线上表变更清单：\n${targetLines}` : "",
+    "",
+    "请按以下硬规则立即执行（禁止猜测）：",
+    "1. **只读连线上库核验表结构**：调用 `migrated-settings_mysql-senguopf-prod` 的 `read_table_schema`（若含索引变更同时调用 `list_indexes`），逐表核对上述目标字段/索引是否已在线上库真实生效。",
+    "2. **若能直接验证线上表已全部变更完成（零缺失、无无法程序化确认项）**：**无需再询问用户**，直接执行：",
+    `   \`node ~/.agents/skills/review-feedback-fix/scripts/post_delivery_check.mjs --task ${taskId}${ws ? ` --workspace "${ws}"` : ""} --submit-review --schema-db-verified "<逐表核验摘要>"\``,
+    "   自动完成去 WIP、注册 Codeup 审查监听并切 `[🚀 待发版]`，完成后简短汇报。",
+    "3. **若无法确认**（连库失败、线上表尚缺目标字段/索引、或包含无法单靠表结构确认的变更）：**严禁去除 WIP**，保持 MR 为 `UNDER_DEV`，切 `[🤔 待拍板]` 并清晰说明线上表实际核验状态，请用户确认后再操作。",
+  ]
+    .filter((line) => line !== "")
+    .join("\n");
+}
+
 export function buildPostDeployPrompt({
   taskId,
   entry,

@@ -67,8 +67,10 @@ import {
   createStreamHealthGuard,
   executeDispatchItem,
   handleCodeupEvent,
+  handleOaApprovalEvent,
   handleUnmatchedReview,
   parseDwsEventControlLine,
+  pollPendingSchemaApprovals,
   runCatchup,
   writeDaemonHeartbeat,
 } from "./lib/dispatch-and-release.mjs";
@@ -93,6 +95,9 @@ async function cmdDaemon(args) {
   const primaryKeys = [];
   if (config.listen.direct_all) primaryKeys.push("user_im_message_receive_o2o_all");
   if (config.listen.at_me) primaryKeys.push("user_im_message_receive_at");
+  if (config.listen.oa_approval !== false) {
+    primaryKeys.push("user_oa_approval_instance_finished", "user_oa_approval_instance_terminated");
+  }
   const extraGroupIds = (config.listen.extra_group_ids || []).filter(Boolean);
   const configuredEventKeys = [
     ...primaryKeys,
@@ -143,6 +148,13 @@ async function cmdDaemon(args) {
   });
 
   const handleEvent = async (rawEvent) => {
+    const rawType = String(rawEvent?.type || "");
+    if (rawType === "user_oa_approval_instance_finished" || rawType === "user_oa_approval_instance_terminated") {
+      const taskIndex = await buildTaskIndex(getWorkspaceDirs(config));
+      await handleOaApprovalEvent({ rawEvent, config, statePath: args.statePath, taskIndex });
+      return;
+    }
+
     const msg = flattenMessage(rawEvent);
     if (!msg.message_id && !msg.combined_text) return;
 
@@ -467,6 +479,9 @@ async function cmdDaemon(args) {
       runCatchup({ config, statePath: args.statePath, reason: "wake_jump", onEvent: handleEvent }).catch(
         (err) => logWarn("Wake catch-up error", { error: err?.message })
       );
+      buildTaskIndex(getWorkspaceDirs(config))
+        .then((taskIndex) => pollPendingSchemaApprovals({ config, statePath: args.statePath, taskIndex }))
+        .catch((err) => logWarn("Wake schema approval catch-up error", { error: err?.message }));
     }
   }, Number(config.heartbeat_ms || 15_000));
 
@@ -626,6 +641,51 @@ export async function cmdRegister(args) {
   });
 }
 
+export async function cmdRegisterSchemaApproval(args) {
+  const taskId = normalizeTaskId(args.task);
+  const instanceId = String(args.instanceId || "").trim();
+  if (!taskId) throw new Error("--task is required");
+  if (!instanceId) throw new Error("--instance-id is required");
+  const config = await loadConfig(args.configPath).catch(() => ({}));
+  const callerAgConvId = await resolveCallerAntigravityConvId(
+    taskId,
+    args.antigravityConvId,
+    config
+  );
+  let targets = [];
+  if (args.targetsJson) {
+    try {
+      const parsed = JSON.parse(args.targetsJson);
+      if (Array.isArray(parsed)) targets = parsed;
+    } catch {}
+  }
+
+  return withStateLock(args.statePath, async () => {
+    const state = await loadState(args.statePath);
+    const ts = nowIso();
+    const prev = state.pending_schema_approvals?.[taskId] || {};
+    state.pending_schema_approvals[taskId] = {
+      task_id: taskId,
+      instance_id: instanceId,
+      workspace_dir: args.workspace || prev.workspace_dir || "",
+      targets,
+      antigravity_conversation_id: callerAgConvId || prev.antigravity_conversation_id || "",
+      status: "pending",
+      registered_at: prev.instance_id === instanceId && prev.registered_at ? prev.registered_at : ts,
+      updated_at: ts,
+    };
+    if (callerAgConvId) {
+      const prevWatch = state.watched_tasks[taskId] || { task_id: taskId, mr_refs: [], auto_fix_round: 0 };
+      prevWatch.antigravity_conversation_id = callerAgConvId;
+      prevWatch.registered_conv_at = ts;
+      prevWatch.updated_at = ts;
+      state.watched_tasks[taskId] = prevWatch;
+    }
+    await saveStateAtomic(state, args.statePath);
+    return { ok: true, schema_approval: state.pending_schema_approvals[taskId] };
+  });
+}
+
 async function cmdResolveTask(args) {
   const taskId = normalizeTaskId(args.task);
   const status = String(args.status || "").trim();
@@ -731,6 +791,7 @@ async function cmdStatus(args) {
     daemon_meta: daemonMeta,
     watched_tasks: state.watched_tasks,
     release_tracking: state.release_tracking,
+    pending_schema_approvals: state.pending_schema_approvals,
     active_triggers: state.active_triggers,
     pending_queue_count: state.pending_queue.length,
     pending_queue: state.pending_queue,
@@ -922,6 +983,9 @@ function parseCliArgs(argv) {
     else if (a === "--text") args.text = argv[++i];
     else if (a === "--sender") args.sender = argv[++i];
     else if (a === "--sender-open-id") args.senderOpenId = argv[++i];
+    else if (a === "--instance-id") args.instanceId = argv[++i];
+    else if (a === "--workspace") args.workspace = argv[++i];
+    else if (a === "--targets-json") args.targetsJson = argv[++i];
     else throw new Error(`Unknown argument: ${a}`);
   }
   return args;
@@ -938,6 +1002,7 @@ async function main() {
         "  watcher.mjs daemon [--config <path>] [--state <path>]",
         "  watcher.mjs status [--state <path>]",
         "  watcher.mjs register --task <BBS-id> [--mr <repo:num,...>] [--reviewer <name>] [--reviewer-open-id <id>] [--conv-id <id>] [--antigravity-conv-id <uuid>] [--chat-type <direct|group>] [--last-msg-id <id>] [--round <N>]",
+        "  watcher.mjs register-schema-approval --task <BBS-id> --instance-id <id> [--workspace <dir>] [--targets-json <json>] [--antigravity-conv-id <uuid>]",
         "  watcher.mjs resolve-task --task <BBS-id> --status <passed|circuit_broken|awaiting_user|waiting_review> [--antigravity-conv-id <uuid>]",
         "  watcher.mjs complete-broadcast --task <BBS-id>",
         "  watcher.mjs test-route --text <msg> [--sender <name>] [--sender-open-id <id>] [--conv-id <id>] [--chat-type <direct|group>] [--dry-run]",
@@ -953,6 +1018,7 @@ async function main() {
     await cmdDaemon(args);
     return;
   } else if (args.cmd === "register") result = await cmdRegister(args);
+  else if (args.cmd === "register-schema-approval") result = await cmdRegisterSchemaApproval(args);
   else if (args.cmd === "resolve-task") result = await cmdResolveTask(args);
   else if (args.cmd === "complete-broadcast") result = await cmdCompleteBroadcast(args);
   else if (args.cmd === "status") result = await cmdStatus(args);
