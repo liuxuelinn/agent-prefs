@@ -184,8 +184,9 @@ export function extractBbsIdFromConversation(conv, dispatcherState = null) {
   return null;
 }
 
-export function isConversationCompleted(conv, completedPrefixes) {
+export function isConversationCompleted(conv, completedPrefixes, useTitleCompletion = false) {
   if (conv?.annotations?.archived) return true;
+  if (!useTitleCompletion) return false;
   const title = String(conv?.annotations?.title || "").trim();
   return (completedPrefixes || []).some((prefix) => prefix && title.startsWith(prefix));
 }
@@ -208,28 +209,83 @@ export function computeSlotPlan({
       : null;
   const slotMode = config?.slot_mode || "active_wip";
   const wipCfg = config?.wip_detection || {};
-  const terminalStatuses = new Set((wipCfg.harness_terminal_statuses || ["completed", "cancelled", "archived"]).map(String));
-  const abandonedStatuses = new Set(["cancelled", "archived"]);
-  const completedPrefixes = wipCfg.completed_title_prefixes || ["[✅ 已完成]", "[✅已完成]"];
+  const terminalStatuses = new Set((wipCfg.harness_terminal_statuses || ["completed", "cancelled", "archived", "shelved"]).map(String));
+  const abandonedStatuses = new Set(["cancelled", "archived", "shelved"]);
+  const useTitleCompletion = Boolean(wipCfg.use_title_completion);
+  const completedPrefixes = wipCfg.completed_title_prefixes || [];
   const verifyMasterMerge = Boolean(wipCfg.verify_master_merge) && masterMergeStatus && typeof masterMergeStatus === "object";
   const countAllProjectBbs = Boolean(wipCfg.count_all_project_bbs_conversations);
   const requireLocalTaskDir = wipCfg.require_local_task_dir !== false && localTaskIds !== null;
 
+  const dispatchedMap = state?.dispatched || {};
+  const ignoredMap = state?.ignored || {};
+  const shelvedMap = state?.shelved || {};
+
   const activeSlots = new Map();
   const allHarnessIds = new Set();
+  const completedHarnessIds = new Set();
+  const excludedIds = new Map(); // id -> { id, source, status, reason, timestamp }
   const knownLocalIds = new Set(localTaskIds ? [...localTaskIds].map(normalizeBbsId).filter(Boolean) : []);
   const mergedTasks = [];
   const ignoredNoLocalDir = [];
+
+  for (const [id, entry] of Object.entries(ignoredMap)) {
+    const norm = normalizeBbsId(id);
+    if (norm) {
+      excludedIds.set(norm, {
+        id: norm,
+        source: "state_ignored",
+        status: "ignored",
+        reason: entry?.reason || "manual_ignore",
+        timestamp: entry?.ignored_at || "",
+      });
+    }
+  }
+  for (const [id, entry] of Object.entries(shelvedMap)) {
+    const norm = normalizeBbsId(id);
+    if (norm && !excludedIds.has(norm)) {
+      excludedIds.set(norm, {
+        id: norm,
+        source: "state_shelved",
+        status: "shelved",
+        reason: entry?.reason || "manual_shelve",
+        timestamp: entry?.shelved_at || "",
+      });
+    }
+  }
 
   for (const ht of harnessTasks || []) {
     const id = normalizeBbsId(ht.task_id);
     if (!id) continue;
     allHarnessIds.add(id);
     knownLocalIds.add(id);
+
     const statusStr = String(ht.status || "");
     const taskStatusStr = String(ht.task_status || "");
+
+    if (excludedIds.has(id)) {
+      // If Harness was resumed to active AFTER the stale state.json ignore/shelve timestamp, let Harness win.
+      const ex = excludedIds.get(id);
+      const htMs = Date.parse(ht.updated_at || "");
+      const exMs = Date.parse(ex?.timestamp || "");
+      if (statusStr === "active" && Number.isFinite(htMs) && Number.isFinite(exMs) && htMs > exMs) {
+        excludedIds.delete(id);
+      } else {
+        continue;
+      }
+    }
+
     const isAbandoned = abandonedStatuses.has(statusStr) || abandonedStatuses.has(taskStatusStr);
-    if (isAbandoned) continue;
+    if (isAbandoned) {
+      const resolvedStatus = abandonedStatuses.has(statusStr) ? statusStr : taskStatusStr;
+      excludedIds.set(id, {
+        id,
+        source: "harness",
+        status: resolvedStatus,
+        reason: ht.status_reason || null,
+      });
+      continue;
+    }
 
     const mergeInfo = verifyMasterMerge ? masterMergeStatus[id] : null;
     if (mergeInfo?.checked && mergeInfo.all_merged) {
@@ -239,6 +295,11 @@ export function computeSlotPlan({
 
     const isTerminal = terminalStatuses.has(statusStr) || terminalStatuses.has(taskStatusStr);
     const unmergedInGit = Boolean(mergeInfo?.checked && !mergeInfo.all_merged);
+
+    if (isTerminal && !unmergedInGit) {
+      completedHarnessIds.add(id);
+      continue;
+    }
 
     if (slotMode === "active_wip" && wipCfg.count_harness_active !== false && (!isTerminal || unmergedInGit)) {
       activeSlots.set(id, {
@@ -256,11 +317,15 @@ export function computeSlotPlan({
     if (wipCfg.count_dispatched_conversations === false) continue;
     if (conv?.annotations?.archived) continue;
     const runState = String(conv?.state?.runState || "");
-    const completed = isConversationCompleted(conv, completedPrefixes);
+    const completed = isConversationCompleted(conv, completedPrefixes, useTitleCompletion);
     const bbsId = extractBbsIdFromConversation(conv, state);
     if (countAllProjectBbs && !bbsId) continue;
     if (runState === "RUN_STATE_RUNNING" && !completed) {
       runningCount += 1;
+    }
+
+    if (bbsId && (excludedIds.has(bbsId) || completedHarnessIds.has(bbsId))) {
+      continue;
     }
 
     const mergeInfo = verifyMasterMerge && bbsId ? masterMergeStatus[bbsId] : null;
@@ -314,8 +379,6 @@ export function computeSlotPlan({
     }
   }
 
-  const dispatchedMap = state?.dispatched || {};
-  const ignoredMap = state?.ignored || {};
   const skipped = [];
   const eligible = [];
 
@@ -324,6 +387,10 @@ export function computeSlotPlan({
   for (const task of candidates || []) {
     if (ignoredMap[task.id]) {
       skipped.push({ id: task.id, title: task.title, reason: "ignored" });
+      continue;
+    }
+    if (shelvedMap[task.id]) {
+      skipped.push({ id: task.id, title: task.title, reason: "shelved" });
       continue;
     }
     const dispEntry = dispatchedMap[task.id];
@@ -374,6 +441,7 @@ export function computeSlotPlan({
     active_count: activeCount,
     available_slots: availableSlots,
     active_slots: [...activeSlots.values()],
+    excluded_tasks: [...excludedIds.values()],
     merged_to_master: mergedTasks,
     ignored_no_local_dir: ignoredNoLocalDir,
     to_dispatch: toDispatch,
@@ -413,7 +481,7 @@ export async function loadConfig(configPath = DEFAULT_CONFIG_PATH) {
 
 export async function loadState(statePath = DEFAULT_STATE_PATH) {
   if (!(await exists(statePath))) {
-    return { version: 1, updated_at: null, dispatched: {}, ignored: {}, last_auth_alert_at: null, last_auth_alert_status: null };
+    return { version: 1, updated_at: null, dispatched: {}, ignored: {}, shelved: {}, last_auth_alert_at: null, last_auth_alert_status: null };
   }
   const raw = await readFile(statePath, "utf-8");
   const parsed = JSON.parse(raw);
@@ -422,6 +490,7 @@ export async function loadState(statePath = DEFAULT_STATE_PATH) {
     updated_at: parsed.updated_at || null,
     dispatched: parsed.dispatched || {},
     ignored: parsed.ignored || {},
+    shelved: parsed.shelved || {},
     last_auth_alert_at: parsed.last_auth_alert_at || null,
     last_auth_alert_status: parsed.last_auth_alert_status || null,
   };
@@ -572,11 +641,20 @@ export async function readHarnessTasks(workspaceDirs) {
         workspace_dir: wsRoot,
         status: getField("status"),
         task_status: getField("task_status"),
+        status_reason: getField("status_reason"),
         current_stage: getField("current_stage"),
+        updated_at: getField("updated_at"),
       };
       const key = normalizeBbsId(item.task_id) || item.task_id;
-      if (!byId.has(key)) {
+      const existing = byId.get(key);
+      if (!existing) {
         byId.set(key, item);
+      } else {
+        const curMs = Date.parse(item.updated_at || "");
+        const prevMs = Date.parse(existing.updated_at || "");
+        if (Number.isFinite(curMs) && (!Number.isFinite(prevMs) || curMs > prevMs)) {
+          byId.set(key, item);
+        }
       }
     }
   }
@@ -739,7 +817,7 @@ async function checkRepoMergedToMaster(repoPath, { taskId, branches, mrIds, mast
   return { merged: false, evidence: null };
 }
 
-export async function verifyTasksMasterMerge(workspaceDir, harnessTasks, config) {
+export async function verifyTasksMasterMerge(workspaceDir, harnessTasks, config, { skipFetch = false } = {}) {
   if (!config?.wip_detection?.verify_master_merge || !workspaceDir) {
     return { statusMap: {}, warnings: [] };
   }
@@ -753,7 +831,6 @@ export async function verifyTasksMasterMerge(workspaceDir, harnessTasks, config)
     return wsRepoMaps.get(key);
   };
   const primaryRepoMap = await getWsRepoMap(primaryWsDir);
-  if (primaryRepoMap.size === 0) return { statusMap: {}, warnings: ["No repositories found in workspace.yaml"] };
 
   const masterRef = config?.wip_detection?.master_ref || "origin/master";
   const parsedTasks = [];
@@ -764,7 +841,7 @@ export async function verifyTasksMasterMerge(workspaceDir, harnessTasks, config)
     if (!id) continue;
     const statusStr = String(ht.status || "");
     const taskStatusStr = String(ht.task_status || "");
-    if (statusStr === "cancelled" || statusStr === "archived" || taskStatusStr === "cancelled" || taskStatusStr === "archived") {
+    if (["cancelled", "archived", "shelved"].includes(statusStr) || ["cancelled", "archived", "shelved"].includes(taskStatusStr)) {
       continue;
     }
     const taskWsDir = ht.workspace_dir ? resolve(ht.workspace_dir) : primaryWsDir;
@@ -806,41 +883,45 @@ export async function verifyTasksMasterMerge(workspaceDir, harnessTasks, config)
   }
 
   const warnings = [];
-  await Promise.all(
-    [...repoPathsToFetch.entries()].map(async ([repoPath, repoName]) => {
-      if (!repoPath || !(await exists(repoPath))) return;
-      const res = await runGit(repoPath, ["fetch", "origin", "master", "--quiet"], 15000);
-      if (!res.ok) {
-        warnings.push(`git fetch origin master failed in ${repoName}: ${res.stderr.slice(0, 120)}`);
-      }
-    })
-  );
+  if (!skipFetch) {
+    await Promise.all(
+      [...repoPathsToFetch.entries()].map(async ([repoPath, repoName]) => {
+        if (!repoPath || !(await exists(repoPath))) return;
+        const res = await runGit(repoPath, ["fetch", "origin", "master", "--quiet"], 15000);
+        if (!res.ok) {
+          warnings.push(`git fetch origin master failed in ${repoName}: ${res.stderr.slice(0, 120)}`);
+        }
+      })
+    );
+  }
 
   const statusMap = {};
-  for (const t of parsedTasks) {
-    const repoResults = [];
-    for (const r of t.repos) {
-      const repoPath = t.repoMap.get(r.repo) || primaryRepoMap.get(r.repo);
-      if (!repoPath || !(await exists(repoPath))) {
-        repoResults.push({ repo: r.repo, merged: false, evidence: "repo_path_missing" });
-        continue;
-      }
-      const res = await checkRepoMergedToMaster(repoPath, {
-        taskId: t.id,
-        branches: r.branches,
-        mrIds: r.mrIds,
-        masterRef,
-      });
-      repoResults.push({ repo: r.repo, ...res });
-    }
-    const unmergedRepos = repoResults.filter((x) => !x.merged).map((x) => x.repo);
-    statusMap[t.id] = {
-      checked: repoResults.length > 0,
-      all_merged: repoResults.length > 0 && unmergedRepos.length === 0,
-      unmerged_repos: unmergedRepos,
-      repos: repoResults,
-    };
-  }
+  await Promise.all(
+    parsedTasks.map(async (t) => {
+      const repoResults = await Promise.all(
+        t.repos.map(async (r) => {
+          const repoPath = t.repoMap.get(r.repo) || primaryRepoMap.get(r.repo);
+          if (!repoPath || !(await exists(repoPath))) {
+            return { repo: r.repo, merged: false, evidence: "repo_path_missing" };
+          }
+          const res = await checkRepoMergedToMaster(repoPath, {
+            taskId: t.id,
+            branches: r.branches,
+            mrIds: r.mrIds,
+            masterRef,
+          });
+          return { repo: r.repo, ...res };
+        })
+      );
+      const unmergedRepos = repoResults.filter((x) => !x.merged).map((x) => x.repo);
+      statusMap[t.id] = {
+        checked: repoResults.length > 0,
+        all_merged: repoResults.length > 0 && unmergedRepos.length === 0,
+        unmerged_repos: unmergedRepos,
+        repos: repoResults,
+      };
+    })
+  );
 
   return { statusMap, warnings };
 }
@@ -1270,6 +1351,8 @@ function parseCliArgs(argv) {
   const args = {
     cmd: argv[0] || "run",
     dryRun: false,
+    noFetch: false,
+    workspaces: "",
     configPath: DEFAULT_CONFIG_PATH,
     statePath: DEFAULT_STATE_PATH,
     cdpUrl: "",
@@ -1286,6 +1369,8 @@ function parseCliArgs(argv) {
   for (let i = 1; i < argv.length; i += 1) {
     const a = argv[i];
     if (a === "--dry-run") args.dryRun = true;
+    else if (a === "--no-fetch") args.noFetch = true;
+    else if (a === "--workspaces") args.workspaces = argv[++i];
     else if (a === "-h" || a === "--help") args.help = true;
     else if (a === "--config") args.configPath = argv[++i];
     else if (a === "--state") args.statePath = argv[++i];
@@ -1511,14 +1596,21 @@ async function cmdRun(args) {
 async function cmdStatus(args) {
   const config = await loadConfig(args.configPath);
   const state = await loadState(args.statePath);
-  const wsDirs = getDispatchWorkspaceDirs(config);
+  const wsDirs = args.workspaces
+    ? String(args.workspaces)
+        .split(",")
+        .map((s) => s.trim())
+        .filter(Boolean)
+        .map((s) => resolve(s))
+    : getDispatchWorkspaceDirs(config);
+  const primaryWsDir = wsDirs[0] || config?.dispatch?.workspace_dir;
   const [harnessTasks, localTaskIds] = await Promise.all([
     readHarnessTasks(wsDirs),
     readLocalTaskDirIds(wsDirs),
   ]);
   const [convRes, mergeCheck] = await Promise.all([
     listDispatchedConversations(config),
-    verifyTasksMasterMerge(config?.dispatch?.workspace_dir, harnessTasks, config),
+    verifyTasksMasterMerge(primaryWsDir, harnessTasks, config, { skipFetch: Boolean(args.noFetch) }),
   ]);
   const plan = computeSlotPlan({
     candidates: [],
@@ -1541,11 +1633,13 @@ async function cmdStatus(args) {
     active_count: plan.active_count,
     available_slots: plan.available_slots,
     active_slots: plan.active_slots,
+    excluded_tasks: plan.excluded_tasks,
     merged_to_master: plan.merged_to_master,
     ignored_no_local_dir: plan.ignored_no_local_dir,
     git_fetch_warnings: mergeCheck.warnings,
     dispatched_total: Object.keys(state.dispatched || {}).length,
     ignored_total: Object.keys(state.ignored || {}).length,
+    shelved_total: Object.keys(state.shelved || {}).length,
     conversation_api_available: convRes.available,
   };
 }
@@ -1557,10 +1651,18 @@ async function cmdReset(args) {
     const state = await loadState(args.statePath);
     const existedDispatched = Boolean(state.dispatched[id]);
     const existedIgnored = Boolean(state.ignored[id]);
+    const existedShelved = Boolean(state.shelved[id]);
     delete state.dispatched[id];
     delete state.ignored[id];
+    delete state.shelved[id];
     await saveStateAtomic(state, args.statePath);
-    return { ok: true, id, removed_dispatched: existedDispatched, removed_ignored: existedIgnored };
+    return {
+      ok: true,
+      id,
+      removed_dispatched: existedDispatched,
+      removed_ignored: existedIgnored,
+      removed_shelved: existedShelved,
+    };
   });
 }
 
@@ -1569,9 +1671,34 @@ async function cmdIgnore(args) {
   if (!id) throw new Error("--id is required");
   return withStateLock(args.statePath, async () => {
     const state = await loadState(args.statePath);
+    delete state.shelved[id];
     state.ignored[id] = { id, reason: args.reason || "manual_ignore", ignored_at: new Date().toISOString() };
     await saveStateAtomic(state, args.statePath);
     return { ok: true, id, ignored: state.ignored[id] };
+  });
+}
+
+async function cmdShelve(args) {
+  const id = normalizeBbsId(args.id);
+  if (!id) throw new Error("--id is required");
+  return withStateLock(args.statePath, async () => {
+    const state = await loadState(args.statePath);
+    delete state.ignored[id];
+    state.shelved[id] = { id, reason: args.reason || "manual_shelve", shelved_at: new Date().toISOString() };
+    await saveStateAtomic(state, args.statePath);
+    return { ok: true, id, shelved: state.shelved[id] };
+  });
+}
+
+async function cmdUnshelve(args) {
+  const id = normalizeBbsId(args.id);
+  if (!id) throw new Error("--id is required");
+  return withStateLock(args.statePath, async () => {
+    const state = await loadState(args.statePath);
+    const existedShelved = Boolean(state.shelved[id]);
+    delete state.shelved[id];
+    await saveStateAtomic(state, args.statePath);
+    return { ok: true, id, removed_shelved: existedShelved };
   });
 }
 
@@ -1646,6 +1773,8 @@ async function main() {
         "  dispatcher.mjs login [--config <path>]",
         "  dispatcher.mjs reset --id <bbs_id> [--state <path>]",
         "  dispatcher.mjs ignore --id <bbs_id> [--reason <text>] [--state <path>]",
+        "  dispatcher.mjs shelve --id <bbs_id> [--reason <text>] [--state <path>]",
+        "  dispatcher.mjs unshelve --id <bbs_id> [--state <path>]",
         "",
       ].join("\n")
     );
@@ -1658,6 +1787,8 @@ async function main() {
   else if (args.cmd === "login") result = await cmdLogin(args);
   else if (args.cmd === "reset") result = await cmdReset(args);
   else if (args.cmd === "ignore") result = await cmdIgnore(args);
+  else if (args.cmd === "shelve") result = await cmdShelve(args);
+  else if (args.cmd === "unshelve") result = await cmdUnshelve(args);
   else throw new Error(`Unknown command: ${args.cmd}`);
 
   process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);

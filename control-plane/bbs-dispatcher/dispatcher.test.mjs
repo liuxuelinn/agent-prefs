@@ -39,10 +39,11 @@ const BASE_CONFIG = {
   ],
   wip_detection: {
     count_harness_active: true,
-    harness_terminal_statuses: ["completed", "cancelled", "archived"],
+    harness_terminal_statuses: ["completed", "cancelled", "archived", "shelved"],
     skip_existing_harness_tasks: true,
     count_dispatched_conversations: true,
-    completed_title_prefixes: ["[✅ 已完成]"],
+    use_title_completion: false,
+    completed_title_prefixes: [],
   },
 };
 
@@ -157,11 +158,11 @@ test("computeSlotPlan enforces max_parallel=10, deduplicates active WIP across h
     { task_id: "BBS-60000", status: "completed", task_status: "completed", current_stage: null },
   ];
 
-  // 1 overlapping with BBS-58418 (deduped), 1 new active dispatched conv, 1 completed conv (not counted)
+  // 1 overlapping with BBS-58418 (deduped), 1 new active dispatched conv, 1 archived conv (not counted)
   const conversations = [
     { id: "c1", metadata: { tags: ["bbs-auto", "bbs:58418"] }, annotations: { title: "[⚙️ 进行中] BBS-58418" }, state: { runState: "RUN_STATE_IDLE" } },
     { id: "c2", metadata: { tags: ["bbs-auto", "bbs:77777"] }, annotations: { title: "[🤔 待拍板] BBS-77777" }, state: { runState: "RUN_STATE_IDLE" } },
-    { id: "c3", metadata: { tags: ["bbs-auto", "bbs:88888"] }, annotations: { title: "[✅ 已完成] BBS-88888" }, state: { runState: "RUN_STATE_IDLE" } },
+    { id: "c3", metadata: { tags: ["bbs-auto", "bbs:88888"] }, annotations: { title: "[✅ 已完成] BBS-88888", archived: true }, state: { runState: "RUN_STATE_IDLE" } },
   ];
 
   const state = {
@@ -449,4 +450,111 @@ test("computeSlotPlan excludes idle conversations without local task directories
   assert.deepEqual(plan.ignored_no_local_dir.map((x) => x.id), ["56359"]);
   // Still skipped in state.dispatched so it won't re-dispatch
   assert.deepEqual(plan.skipped.map((s) => `${s.id}:${s.reason}`), ["56359:already_dispatched"]);
+});
+
+test("computeSlotPlan releases slots via harness cancelled/shelved and state ignored/shelved, ignoring untrusted title prefixes", () => {
+  const cfg = {
+    ...BASE_CONFIG,
+    wip_detection: {
+      ...BASE_CONFIG.wip_detection,
+      count_all_project_bbs_conversations: true,
+      use_title_completion: false,
+    },
+  };
+  const harnessTasks = [
+    // Cancelled in harness (duplicate task) => MUST NOT occupy slot even if conversation is unarchived
+    { task_id: "BBS-59974", status: "cancelled", task_status: "cancelled", status_reason: "重复关联BBS-59052", current_stage: null },
+    // Shelved in harness => MUST NOT occupy slot
+    { task_id: "BBS-60150", status: "shelved", task_status: "shelved", status_reason: "暂缓排期", current_stage: "S1" },
+    // Active in harness, but marked ignored in state.json => MUST NOT occupy slot
+    { task_id: "BBS-60200", status: "active", task_status: "executing", current_stage: "S1" },
+    // Active in harness, but marked shelved in state.json => MUST NOT occupy slot
+    { task_id: "BBS-60201", status: "active", task_status: "executing", current_stage: "S1" },
+    // Active in harness, title falsely set to [✅ 已完成] => MUST STILL occupy slot (titles are untrusted)
+    { task_id: "BBS-60300", status: "active", task_status: "executing", current_stage: "S3" },
+  ];
+  const conversations = [
+    { id: "c-cancel", annotations: { title: "[✅ 已完成] BBS-59974 已关联BBS-59052" }, state: { runState: "RUN_STATE_IDLE" } },
+    { id: "c-shelve", annotations: { title: "[🤔 待拍板] BBS-60150 精简导航" }, state: { runState: "RUN_STATE_IDLE" } },
+    { id: "c-ignored", annotations: { title: "[⚙️ 进行中] BBS-60200" }, state: { runState: "RUN_STATE_IDLE" } },
+    { id: "c-shelved-state", annotations: { title: "[⚙️ 进行中] BBS-60201" }, state: { runState: "RUN_STATE_IDLE" } },
+    { id: "c-false-title", annotations: { title: "[✅ 已完成] BBS-60300 误标标题" }, state: { runState: "RUN_STATE_IDLE" } },
+  ];
+  const candidates = [
+    { id: "59974", title: "重复任务", level: 4, assigned_at: "2026-12-28 10:00:00" },
+    { id: "60150", title: "搁置任务", level: 3, assigned_at: "2026-12-28 10:00:00" },
+    { id: "60200", title: "忽略任务", level: 3, assigned_at: "2026-12-28 10:00:00" },
+    { id: "60201", title: "台账搁置", level: 3, assigned_at: "2026-12-28 10:00:00" },
+  ];
+  const plan = computeSlotPlan({
+    candidates,
+    harnessTasks,
+    conversations,
+    state: {
+      dispatched: {},
+      ignored: { "60200": { id: "60200", reason: "不做了" } },
+      shelved: { "60201": { id: "60201", reason: "下月再看" } },
+    },
+    config: cfg,
+  });
+
+  assert.deepEqual(plan.active_slots.map((s) => s.id), ["60300"]);
+  assert.equal(plan.active_count, 1);
+  assert.equal(plan.available_slots, 9);
+  assert.deepEqual(
+    plan.excluded_tasks.map((e) => `${e.id}:${e.source}:${e.status}`).sort(),
+    [
+      "59974:harness:cancelled",
+      "60150:harness:shelved",
+      "60200:state_ignored:ignored",
+      "60201:state_shelved:shelved",
+    ]
+  );
+  assert.deepEqual(
+    plan.skipped.map((s) => `${s.id}:${s.reason}`).sort(),
+    [
+      "59974:exists_in_harness",
+      "60150:exists_in_harness",
+      "60200:ignored",
+      "60201:shelved",
+    ]
+  );
+  assert.equal(plan.to_dispatch.length, 0);
+});
+
+test("computeSlotPlan does not resurrect completed non-git Harness tasks via unarchived conversations and lets newer Harness resume override stale state.shelved", () => {
+  const cfg = {
+    ...BASE_CONFIG,
+    wip_detection: {
+      ...BASE_CONFIG.wip_detection,
+      count_all_project_bbs_conversations: true,
+      use_title_completion: false,
+    },
+  };
+  const harnessTasks = [
+    // Completed docs-only task with NO git merge info -> must NOT be resurrected by unarchived conversation
+    { task_id: "BBS-60401", status: "completed", task_status: "completed", current_stage: null, updated_at: "2026-12-29T01:00:00Z" },
+    // Resumed in Harness AFTER stale state.shelved -> Harness active wins
+    { task_id: "BBS-60402", status: "active", task_status: "executing", current_stage: "S1", updated_at: "2026-12-29T02:00:00Z" },
+  ];
+  const conversations = [
+    { id: "c-doc", annotations: { title: "[✅ 已完成] BBS-60401 纯文档任务" }, state: { runState: "RUN_STATE_IDLE" } },
+    { id: "c-res", annotations: { title: "[⚙️ 进行中] BBS-60402 已恢复任务" }, state: { runState: "RUN_STATE_IDLE" } },
+  ];
+  const plan = computeSlotPlan({
+    candidates: [],
+    harnessTasks,
+    conversations,
+    state: {
+      dispatched: {},
+      ignored: {},
+      shelved: {
+        "60402": { id: "60402", reason: "旧搁置", shelved_at: "2026-12-28T10:00:00Z" },
+      },
+    },
+    config: cfg,
+  });
+  assert.deepEqual(plan.active_slots.map((s) => s.id), ["60402"]);
+  assert.equal(plan.active_count, 1);
+  assert.equal(plan.excluded_tasks.length, 0);
 });
