@@ -64,9 +64,11 @@ import {
 } from "./lib/conversation-bridge.mjs";
 import {
   computePrunedTriggerIds,
+  createStreamHealthGuard,
   executeDispatchItem,
   handleCodeupEvent,
   handleUnmatchedReview,
+  parseDwsEventControlLine,
   runCatchup,
   writeDaemonHeartbeat,
 } from "./lib/dispatch-and-release.mjs";
@@ -84,6 +86,55 @@ async function cmdDaemon(args) {
   let everReady = false;
   let lastHeartbeatMs = Date.now();
   const childProcs = new Set();
+  const ownedSubscribeIds = new Map();
+  const readyLabels = new Set();
+  let postReadyHealthTimer = null;
+
+  const primaryKeys = [];
+  if (config.listen.direct_all) primaryKeys.push("user_im_message_receive_o2o_all");
+  if (config.listen.at_me) primaryKeys.push("user_im_message_receive_at");
+  const extraGroupIds = (config.listen.extra_group_ids || []).filter(Boolean);
+  const configuredEventKeys = [
+    ...primaryKeys,
+    ...(extraGroupIds.length > 0 ? ["user_im_message_receive_group"] : []),
+  ];
+
+  const getActiveExpectedEventKeys = () => {
+    const keys = [];
+    if (readyLabels.has("primary")) keys.push(...primaryKeys);
+    for (const lbl of readyLabels) {
+      if (lbl.startsWith("group:")) {
+        keys.push("user_im_message_receive_group");
+        break;
+      }
+    }
+    return keys;
+  };
+
+  const healthGuard = createStreamHealthGuard({
+    config,
+    getExpectedEventKeys: getActiveExpectedEventKeys,
+    getOwnedSubscribeIds: () => {
+      const merged = new Set();
+      for (const sids of ownedSubscribeIds.values()) {
+        for (const sid of sids) merged.add(sid);
+      }
+      return merged;
+    },
+    onHeal: async ({ busPid, canResetBus }) => {
+      if (shuttingDown) return;
+      if (canResetBus && busPid > 0) {
+        try {
+          process.kill(busPid, "SIGTERM");
+        } catch {}
+      }
+      for (const proc of childProcs) {
+        try {
+          proc.kill("SIGTERM");
+        } catch {}
+      }
+    },
+  });
 
   await withStateLock(args.statePath, async () => {
     const s = await loadState(args.statePath);
@@ -253,6 +304,7 @@ async function cmdDaemon(args) {
       const connectedAt = Date.now();
       let readySeen = false;
       let stderrBuf = "";
+      let stderrLineBuf = "";
       let stdoutBuf = "";
 
       logInfo(`Starting dws stream [${label}]`, { args: eventArgs });
@@ -279,28 +331,70 @@ async function cmdDaemon(args) {
         }
       });
 
+      const handleStderrLine = (rawLine) => {
+        const line = rawLine.trim();
+        if (!line) return;
+        const ctrl = parseDwsEventControlLine(line);
+        if (ctrl?.subscribeId) {
+          let sidSet = ownedSubscribeIds.get(proc);
+          if (!sidSet) {
+            sidSet = new Set();
+            ownedSubscribeIds.set(proc, sidSet);
+          }
+          if (ctrl.type === "subscription_stopped") {
+            sidSet.delete(ctrl.subscribeId);
+          } else {
+            sidSet.add(ctrl.subscribeId);
+          }
+        }
+        if (ctrl?.type === "ready") {
+          readySeen = true;
+          readyLabels.add(label);
+          streamReady = readyLabels.size > 0;
+          const isReconnect = everReady;
+          everReady = true;
+          logInfo(`Stream ready [${label}]`, { line });
+          runCatchup({
+            config,
+            statePath: args.statePath,
+            reason: isReconnect ? "reconnect" : "startup",
+            onEvent: handleEvent,
+          }).catch((err) => logWarn("Catch-up error", { error: err?.message }));
+
+          if (config.stream_health?.enabled !== false && configuredEventKeys.length > 0) {
+            if (postReadyHealthTimer) clearTimeout(postReadyHealthTimer);
+            const rawDelay = Number(config.stream_health?.post_ready_delay_ms);
+            const delayMs = Math.max(1_000, Number.isFinite(rawDelay) ? rawDelay : 10_000);
+            postReadyHealthTimer = setTimeout(() => {
+              postReadyHealthTimer = null;
+              if (!shuttingDown && readyLabels.size > 0) {
+                healthGuard.check("post_ready").catch((err) =>
+                  logWarn("Post-ready health check error", { error: err?.message })
+                );
+              }
+            }, delayMs);
+          }
+        } else {
+          logInfo(`[dws:${label}] ${line}`);
+        }
+      };
+
       proc.stderr.setEncoding("utf-8");
       proc.stderr.on("data", (chunk) => {
         stderrBuf += chunk;
         if (stderrBuf.length > 16_384) stderrBuf = stderrBuf.slice(-16_384);
-        for (const line of chunk.split(/\r?\n/)) {
-          if (!line.trim()) continue;
-          if (/\[event\]\s+ready\b/.test(line)) {
-            readySeen = true;
-            streamReady = true;
-            const isReconnect = everReady;
-            everReady = true;
-            logInfo(`Stream ready [${label}]`, { line: line.trim() });
-            runCatchup({
-              config,
-              statePath: args.statePath,
-              reason: isReconnect ? "reconnect" : "startup",
-              onEvent: handleEvent,
-            }).catch((err) => logWarn("Catch-up error", { error: err?.message }));
-          } else {
-            logInfo(`[dws:${label}] ${line.trim()}`);
-          }
+        stderrLineBuf += chunk;
+        const lines = stderrLineBuf.split(/\r?\n/);
+        stderrLineBuf = lines.pop() || "";
+        for (const line of lines) {
+          handleStderrLine(line);
         }
+      });
+      proc.stderr.on("end", () => {
+        if (stderrLineBuf.trim()) {
+          handleStderrLine(stderrLineBuf);
+        }
+        stderrLineBuf = "";
       });
 
       proc.on("error", (err) => {
@@ -309,7 +403,9 @@ async function cmdDaemon(args) {
 
       proc.on("close", (code, signal) => {
         childProcs.delete(proc);
-        if (label === "primary") streamReady = false;
+        ownedSubscribeIds.delete(proc);
+        readyLabels.delete(label);
+        streamReady = readyLabels.size > 0;
         if (shuttingDown) return;
 
         const uptime = Date.now() - connectedAt;
@@ -326,17 +422,13 @@ async function cmdDaemon(args) {
   };
 
   // Start primary personal IM stream (O2O all + @me)
-  const primaryKeys = [];
-  if (config.listen.direct_all) primaryKeys.push("user_im_message_receive_o2o_all");
-  if (config.listen.at_me) primaryKeys.push("user_im_message_receive_at");
   if (primaryKeys.length > 0) {
     spawnDwsStream("primary", ["event", "consume", ...primaryKeys, "--flatten", "-f", "ndjson"]);
   } else {
     logWarn("Neither direct_all nor at_me enabled; only extra_group_ids will be listened");
   }
 
-  for (const gid of config.listen.extra_group_ids || []) {
-    if (!gid) continue;
+  for (const gid of extraGroupIds) {
     spawnDwsStream(`group:${gid}`, [
       "event",
       "consume",
@@ -348,6 +440,19 @@ async function cmdDaemon(args) {
       "ndjson",
     ]);
   }
+
+  const rawHealthInterval = Number(config.stream_health?.interval_ms);
+  const healthIntervalMs = Math.max(30_000, Number.isFinite(rawHealthInterval) ? rawHealthInterval : 300_000);
+  const healthTimer =
+    config.stream_health?.enabled !== false && configuredEventKeys.length > 0
+      ? setInterval(() => {
+          if (!shuttingDown && readyLabels.size > 0) {
+            healthGuard.check("periodic").catch((err) =>
+              logWarn("Periodic health check error", { error: err?.message })
+            );
+          }
+        }, healthIntervalMs)
+      : null;
 
   const heartbeatTimer = setInterval(() => {
     const now = Date.now();
@@ -377,6 +482,8 @@ async function cmdDaemon(args) {
     shuttingDown = true;
     logInfo(`Received ${sig}; shutting down cleanly`);
     clearInterval(heartbeatTimer);
+    if (healthTimer) clearInterval(healthTimer);
+    if (postReadyHealthTimer) clearTimeout(postReadyHealthTimer);
     aggregator.flushAll();
     const waits = [];
     for (const proc of childProcs) {

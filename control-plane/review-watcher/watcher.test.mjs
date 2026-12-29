@@ -39,6 +39,9 @@ import {
   saveStateAtomic,
   getWorkspaceDirs,
   ACTIVE_WATCH_STATUSES,
+  parseDwsEventControlLine,
+  evaluateDwsSubscriptionHealth,
+  createStreamHealthGuard,
 } from "./watcher.mjs";
 
 const BASE_CONFIG = {
@@ -1452,4 +1455,249 @@ test("getWorkspaceDirs discovers sibling pf_ws* workspaces and ACTIVE_WATCH_STAT
   } finally {
     await rm(root, { recursive: true, force: true });
   }
+});
+
+test("evaluateDwsSubscriptionHealth detects missing cloud subscriptions and protects shared bus", () => {
+  const activePayload = {
+    bus: {
+      live: {
+        bus: { pid: 61826 },
+        consumers: [{ pid: 61816, subscribe_id: "subId-own-1" }],
+      },
+    },
+    subscriptions: [
+      { subscribe_id: "subId-own-1", event_key: "user_im_message_receive_o2o_all", status: "active" },
+    ],
+  };
+  const ok = evaluateDwsSubscriptionHealth({
+    statusPayload: activePayload,
+    expectedEventKeys: ["user_im_message_receive_o2o_all"],
+    ownedSubscribeIds: new Set(["subId-own-1"]),
+  });
+  assert.equal(ok.healthy, true);
+  assert.equal(ok.indeterminate, false);
+
+  // Silent drop: bus alive, consumer attached, but cloud subscriptions is []
+  const droppedPayload = {
+    bus: {
+      live: {
+        bus: { pid: 3299 },
+        consumers: [{ pid: 23023, subscribe_id: "subId-own-1" }],
+      },
+    },
+    subscriptions: [],
+  };
+  const droppedSolo = evaluateDwsSubscriptionHealth({
+    statusPayload: droppedPayload,
+    expectedEventKeys: ["user_im_message_receive_o2o_all"],
+    ownedSubscribeIds: new Set(["subId-own-1"]),
+  });
+  assert.equal(droppedSolo.healthy, false);
+  assert.equal(droppedSolo.reason, "missing_cloud_subscriptions");
+  assert.deepEqual(droppedSolo.missingKeys, ["user_im_message_receive_o2o_all"]);
+  assert.equal(droppedSolo.busPid, 3299);
+  assert.equal(droppedSolo.canResetBus, true);
+
+  // Shared bus with another consumer -> must NOT reset bus
+  const sharedPayload = {
+    bus: {
+      live: {
+        bus: { pid: 3299 },
+        consumers: [
+          { pid: 23023, subscribe_id: "subId-own-1" },
+          { pid: 99999, subscribe_id: "subId-other-tool" },
+        ],
+      },
+    },
+    subscriptions: [],
+  };
+  const droppedShared = evaluateDwsSubscriptionHealth({
+    statusPayload: sharedPayload,
+    expectedEventKeys: ["user_im_message_receive_o2o_all"],
+    ownedSubscribeIds: new Set(["subId-own-1"]),
+  });
+  assert.equal(droppedShared.healthy, false);
+  assert.equal(droppedShared.canResetBus, false);
+  assert.equal(droppedShared.otherConsumersCount, 1);
+
+  // Non-active subscription status must be treated as missing
+  const inactivePayload = {
+    bus: {
+      live: {
+        bus: { pid: 3299 },
+        consumers: [
+          { pid: 23023, subscribe_id: "subId-own-1" },
+          { pid: 23023, subscribe_id: "subId-own-2" },
+        ],
+      },
+    },
+    subscriptions: [
+      { subscribe_id: "subId-own-1", event_key: "user_im_message_receive_o2o_all", status: "inactive" },
+      { subscribe_id: "subId-own-2", event_key: "user_im_message_receive_at", status: "active" },
+    ],
+  };
+  const inactiveRes = evaluateDwsSubscriptionHealth({
+    statusPayload: inactivePayload,
+    expectedEventKeys: ["user_im_message_receive_o2o_all", "user_im_message_receive_at"],
+    ownedSubscribeIds: new Set(["subId-own-1", "subId-own-2"]),
+  });
+  assert.equal(inactiveRes.healthy, false);
+  assert.deepEqual(inactiveRes.missingKeys, ["user_im_message_receive_o2o_all"]);
+  assert.equal(inactiveRes.canResetBus, true);
+  assert.equal(inactiveRes.otherConsumersCount, 0);
+
+  // Missing bus.live / consumers with stale entry.holder_pid -> must NOT reset bus (prevents killing reused PID)
+  const staleEntryPayload = {
+    bus: {
+      entry: { holder_pid: 12345, meta: { bus_pid: 12345 } },
+      live: null,
+    },
+    subscriptions: [],
+  };
+  const staleEntryRes = evaluateDwsSubscriptionHealth({
+    statusPayload: staleEntryPayload,
+    expectedEventKeys: ["user_im_message_receive_o2o_all"],
+    ownedSubscribeIds: new Set(["subId-own-1"]),
+  });
+  assert.equal(staleEntryRes.healthy, false);
+  assert.equal(staleEntryRes.canResetBus, false);
+  assert.equal(staleEntryRes.busPid, 0);
+  assert.equal(staleEntryRes.otherConsumersCount, null);
+
+  // Invalid payload -> fail-safe indeterminate (never kill)
+  const invalid = evaluateDwsSubscriptionHealth({
+    statusPayload: { error: "timeout" },
+    expectedEventKeys: ["user_im_message_receive_o2o_all"],
+  });
+  assert.equal(invalid.healthy, true);
+  assert.equal(invalid.indeterminate, true);
+});
+
+test("createStreamHealthGuard enforces post_ready immediate heal, periodic 2-strike confirm, error ignore, and cooldown", async () => {
+  let nowMs = 1_000_000;
+  let statusMode = "missing";
+  const healedCalls = [];
+
+  const guard = createStreamHealthGuard({
+    config: {
+      stream_health: {
+        enabled: true,
+        consecutive_failures: 2,
+        heal_cooldown_ms: 300_000,
+      },
+    },
+    expectedEventKeys: ["user_im_message_receive_o2o_all"],
+    getOwnedSubscribeIds: () => new Set(["subId-own-1"]),
+    nowFn: () => nowMs,
+    runDwsStatus: async () => {
+      if (statusMode === "error") throw new Error("network timeout");
+      if (statusMode === "healthy") {
+        return {
+          bus: { live: { bus: { pid: 5000 }, consumers: [{ subscribe_id: "subId-own-1" }] } },
+          subscriptions: [{ event_key: "user_im_message_receive_o2o_all", status: "active" }],
+        };
+      }
+      return {
+        bus: { live: { bus: { pid: 5000 }, consumers: [{ subscribe_id: "subId-own-1" }] } },
+        subscriptions: [],
+      };
+    },
+    onHeal: async (info) => {
+      healedCalls.push(info);
+    },
+  });
+
+  // Periodic strike 1 -> wait confirm
+  const r1 = await guard.check("periodic");
+  assert.equal(r1.action, "warn_wait_confirm");
+  assert.equal(healedCalls.length, 0);
+
+  // Transient CLI error -> ignored, does not increment strike count
+  statusMode = "error";
+  const rErr = await guard.check("periodic");
+  assert.equal(rErr.action, "error_ignored");
+  assert.equal(healedCalls.length, 0);
+
+  // Periodic strike 2 -> triggers heal
+  statusMode = "missing";
+  const r2 = await guard.check("periodic");
+  assert.equal(r2.action, "healed");
+  assert.equal(healedCalls.length, 1);
+  assert.equal(healedCalls[0].canResetBus, true);
+  assert.equal(healedCalls[0].busPid, 5000);
+
+  // Within cooldown -> skipped even for post_ready
+  nowMs += 60_000;
+  const rCool = await guard.check("post_ready");
+  assert.equal(rCool.action, "cooldown_skipped");
+  assert.equal(healedCalls.length, 1);
+
+  // After cooldown -> post_ready heals on first strike
+  nowMs += 300_000;
+  const rPost = await guard.check("post_ready");
+  assert.equal(rPost.action, "healed");
+  assert.equal(healedCalls.length, 2);
+
+  // Healthy check resets state cleanly
+  statusMode = "healthy";
+  const rOk = await guard.check("periodic");
+  assert.equal(rOk.action, "healthy");
+  assert.equal(guard.getState().consecutiveUnhealthy, 0);
+
+  // Concurrent call while inFlight is skipped
+  let releaseStatus;
+  const slowGuard = createStreamHealthGuard({
+    config: { stream_health: { enabled: true } },
+    expectedEventKeys: ["user_im_message_receive_o2o_all"],
+    runDwsStatus: () =>
+      new Promise((resolve) => {
+        releaseStatus = () =>
+          resolve({
+            subscriptions: [{ event_key: "user_im_message_receive_o2o_all", status: "active" }],
+          });
+      }),
+  });
+  const p1 = slowGuard.check("periodic");
+  const p2 = await slowGuard.check("periodic");
+  assert.equal(p2.action, "skipped_inflight");
+  releaseStatus();
+  const p1Res = await p1;
+  assert.equal(p1Res.action, "healthy");
+
+  // Dynamic getExpectedEventKeys & invalid numeric config fallback
+  const dynGuard = createStreamHealthGuard({
+    config: {
+      stream_health: {
+        enabled: true,
+        consecutive_failures: "bad",
+        heal_cooldown_ms: NaN,
+      },
+    },
+    getExpectedEventKeys: () => [],
+    runDwsStatus: async () => {
+      throw new Error("should not run when no streams ready");
+    },
+  });
+  const dynRes = await dynGuard.check("periodic");
+  assert.equal(dynRes.action, "no_expected_keys");
+});
+
+test("parseDwsEventControlLine parses single-event ready, multi-event subscription, and stopped lines", () => {
+  assert.deepEqual(
+    parseDwsEventControlLine("[event] ready event_key=user_im_message_receive_o2o_all bus_pid=3299 subscribe_id=subId-1"),
+    { type: "ready", subscribeId: "subId-1" }
+  );
+  assert.deepEqual(
+    parseDwsEventControlLine("[event] ready event_count=2 bus_pid=3299"),
+    { type: "ready", subscribeId: "" }
+  );
+  assert.deepEqual(
+    parseDwsEventControlLine("[event] subscription event_key=user_im_message_receive_at subscribe_id=subId-2"),
+    { type: "subscription_added", subscribeId: "subId-2" }
+  );
+  assert.deepEqual(
+    parseDwsEventControlLine("[event] subscription stopped event_key=user_im_message_receive_at subscribe_id=subId-2"),
+    { type: "subscription_stopped", subscribeId: "subId-2" }
+  );
+  assert.equal(parseDwsEventControlLine("[event] transport {\"state\":\"idle\"}"), null);
 });

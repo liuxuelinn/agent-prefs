@@ -1666,40 +1666,59 @@ async function cmdReset(args) {
   });
 }
 
+async function syncAntigravityTitleBestEffort(bbsId, status) {
+  if (!process.env.ANTIGRAVITY_LS_ADDRESS || !process.env.ANTIGRAVITY_CSRF_TOKEN) return;
+  const helperPath = join(homedir(), ".config", "agent-prefs", "collab_helper.py");
+  if (!(await exists(helperPath))) return;
+  try {
+    await execFileAsync("python3", [helperPath, "set-status", status, "--bbs-id", String(bbsId)], {
+      timeout: 5000,
+    });
+  } catch {
+    // Best-effort visual title sync; never fail state update.
+  }
+}
+
 async function cmdIgnore(args) {
   const id = normalizeBbsId(args.id);
   if (!id) throw new Error("--id is required");
-  return withStateLock(args.statePath, async () => {
+  const res = await withStateLock(args.statePath, async () => {
     const state = await loadState(args.statePath);
     delete state.shelved[id];
     state.ignored[id] = { id, reason: args.reason || "manual_ignore", ignored_at: new Date().toISOString() };
     await saveStateAtomic(state, args.statePath);
     return { ok: true, id, ignored: state.ignored[id] };
   });
+  await syncAntigravityTitleBestEffort(id, "cancelled");
+  return res;
 }
 
 async function cmdShelve(args) {
   const id = normalizeBbsId(args.id);
   if (!id) throw new Error("--id is required");
-  return withStateLock(args.statePath, async () => {
+  const res = await withStateLock(args.statePath, async () => {
     const state = await loadState(args.statePath);
     delete state.ignored[id];
     state.shelved[id] = { id, reason: args.reason || "manual_shelve", shelved_at: new Date().toISOString() };
     await saveStateAtomic(state, args.statePath);
     return { ok: true, id, shelved: state.shelved[id] };
   });
+  await syncAntigravityTitleBestEffort(id, "shelved");
+  return res;
 }
 
 async function cmdUnshelve(args) {
   const id = normalizeBbsId(args.id);
   if (!id) throw new Error("--id is required");
-  return withStateLock(args.statePath, async () => {
+  const res = await withStateLock(args.statePath, async () => {
     const state = await loadState(args.statePath);
     const existedShelved = Boolean(state.shelved[id]);
     delete state.shelved[id];
     await saveStateAtomic(state, args.statePath);
     return { ok: true, id, removed_shelved: existedShelved };
   });
+  await syncAntigravityTitleBestEffort(id, "working");
+  return res;
 }
 
 async function cmdLogin(args) {

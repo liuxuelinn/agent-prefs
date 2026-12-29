@@ -15,7 +15,16 @@ CONTROL_PLANE_DIR = REPO_DIR / "control-plane"
 # Runtime state, secrets.env, SQLite DBs, usage logs, daemon PIDs, and lockfiles are NEVER mirrored.
 CONTROL_PLANE_ALLOWLIST = {
     "bbs-dispatcher": ("config.json", "dispatcher.mjs", "dispatcher.test.mjs"),
-    "review-watcher": ("config.json", "watcher.mjs", "watcher.test.mjs"),
+    "review-watcher": (
+        "config.json",
+        "watcher.mjs",
+        "watcher.test.mjs",
+        "lib/conversation-bridge.mjs",
+        "lib/dispatch-and-release.mjs",
+        "lib/message-classifier.mjs",
+        "lib/state-store.mjs",
+        "lib/task-index.mjs",
+    ),
     "dev-guard": ("dev_guard.py", "pf_micro_proxy.mjs"),
     "sg-code-review": ("config.json",),
 }
@@ -48,13 +57,18 @@ def mirror_control_plane():
             continue
         dst_dir = CONTROL_PLANE_DIR / component
         dst_dir.mkdir(parents=True, exist_ok=True)
-        allowed_set = set(filenames)
-        for existing in list(dst_dir.iterdir()):
-            if existing.name not in allowed_set:
-                if existing.is_dir():
-                    shutil.rmtree(existing, ignore_errors=True)
-                else:
+        allowed_rel = {Path(fname).as_posix() for fname in filenames}
+        for existing in sorted(dst_dir.rglob("*"), reverse=True):
+            rel = existing.relative_to(dst_dir).as_posix()
+            if existing.is_file() or existing.is_symlink():
+                if rel not in allowed_rel:
                     existing.unlink()
+            elif existing.is_dir():
+                try:
+                    if not any(existing.iterdir()):
+                        existing.rmdir()
+                except OSError:
+                    pass
         for fname in filenames:
             src_file = src_dir / fname
             if not src_file.is_file():
@@ -64,6 +78,7 @@ def mirror_control_plane():
                 print(f"SKIP {src_file}: inline secret pattern detected", file=sys.stderr)
                 continue
             dst_file = dst_dir / fname
+            dst_file.parent.mkdir(parents=True, exist_ok=True)
             old_text = dst_file.read_text(encoding="utf-8", errors="replace") if dst_file.is_file() else None
             if old_text != text:
                 shutil.copy2(src_file, dst_file)
