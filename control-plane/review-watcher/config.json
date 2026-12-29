@@ -177,6 +177,7 @@
       "收银平板端": "pf_cashier_tablet",
       "批发平板端": "pf_cashier_tablet",
       "pf_cashier_tablet": "pf_cashier_tablet",
+      "批发-微前端": "senguo-pf-micro-front",
       "批发微前端": "senguo-pf-micro-front",
       "senguo-pf-micro-front": "senguo-pf-micro-front",
       "采购助手小程序": "cg-helper-wxapp",

@@ -391,6 +391,19 @@ export function extractDeclaredEnds(text) {
     .filter(Boolean);
 }
 
+export function lookupAppRepo(appRepoMap, appName) {
+  const clean = String(appName || "").trim();
+  if (!clean || !appRepoMap) return "";
+  if (appRepoMap[clean]) return appRepoMap[clean];
+  const norm = (s) => String(s || "").trim().replace(/[\s\-_]+/g, "").toLowerCase();
+  const target = norm(clean);
+  if (!target) return "";
+  for (const [k, v] of Object.entries(appRepoMap)) {
+    if (v && norm(k) === target) return v;
+  }
+  return "";
+}
+
 export function resolveRequiredRepos({
   declaredEnds = [],
   entryRepos = [],
@@ -409,7 +422,7 @@ export function resolveRequiredRepos({
     for (const end of declaredEnds) {
       const clean = String(end || "").trim();
       if (!clean) continue;
-      const mapped = appRepoMap && appRepoMap[clean] ? appRepoMap[clean] : `unmapped:${clean}`;
+      const mapped = lookupAppRepo(appRepoMap, clean) || `unmapped:${clean}`;
       if (mapped.startsWith("unmapped:")) {
         unmappedCount += 1;
       } else if (!mappedRepos.includes(mapped)) {
@@ -532,7 +545,7 @@ export function parseCodeupNotification(msg, config) {
   if (/以下合并请求已上线/.test(text)) {
     const appMatch = text.match(/[「\[【]([^」\]】]+)[」\]】]\s*以下合并请求已上线/);
     const appName = appMatch ? appMatch[1].trim() : "";
-    const repo = (cfg.app_repo_map && cfg.app_repo_map[appName]) || "";
+    const repo = lookupAppRepo(cfg.app_repo_map, appName);
 
     const items = [];
     const seenNums = new Set();

@@ -1932,3 +1932,39 @@ test("cmdRegisterSchemaApproval and pollPendingSchemaApprovals dispatch wakeup o
 
   await rm(dir, { recursive: true, force: true });
 });
+
+test("parseCodeupNotification normalizes hyphenated app names like 批发-微前端 without matching -grey", () => {
+  const cfg = {
+    codeup: {
+      enabled: true,
+      sender_names: ["Codeup"],
+      sender_open_ids: [],
+      app_repo_map: {
+        批发微前端: "senguo-pf-micro-front",
+        "批发-后端": "pf-backend",
+      },
+    },
+  };
+  const prodRes = parseCodeupNotification(
+    {
+      sender: "Codeup",
+      combined_text:
+        "「批发-微前端」以下合并请求已上线：\n• #20261210#59052#收银结算单支持会员承担未付款垫付费用（含0元单）【批发后端、批发微前端、批发易移动端】",
+    },
+    cfg
+  );
+  assert.equal(prodRes?.intent, "mr_deployed");
+  assert.equal(prodRes?.codeup?.app_name, "批发-微前端");
+  assert.equal(prodRes?.codeup?.repo, "senguo-pf-micro-front");
+
+  const greyRes = parseCodeupNotification(
+    {
+      sender: "Codeup",
+      combined_text:
+        "「批发-微前端-grey」以下合并请求已上线：\n• #20261210#59052#收银结算单支持会员承担未付款垫付费用（含0元单）【批发后端、批发微前端、批发易移动端】",
+    },
+    cfg
+  );
+  assert.equal(greyRes?.intent, "mr_deployed");
+  assert.equal(greyRes?.codeup?.repo, "");
+});
