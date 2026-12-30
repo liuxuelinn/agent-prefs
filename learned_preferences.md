@@ -16,3 +16,4 @@
 - **[project | general]** 在途任务与自动派发槽位统一以存在本地任务目录（`.harness/tasks`、`docs`、`.worktrees`）且代码尚未合入 `origin/master` 为准（运行态初始化中会话除外）；任务看板默认按 `[待验收/待拍板/待发版与进行中]` 三段式连续编号单行列表展示（触发：统计在途任务槽位或输出任务看板）
 - **[project | pf]** 批发业务 S1 方案定界默认原则：① 已有手机端（`senguo-pf-easy-mobile`）入口的高频财务能力，新特性默认优先评估与 PC 后台双端同步支持；② 新功能与新导出改造默认仅面向新货品模式店铺（`goods_catalogue==1`），不扩大影响老货品模式店铺（触发：批发需求分析与 S1 方案范围定界）
 - **[global | general]** Chrome 136+ 每次新建 CDP 连接都会弹出 Allow remote debugging 确认框；已有常驻 chrome-devtools MCP 连接时禁止反复调用 cdp_screenshot.mjs，优先复用已授权会话或最少次数截图（纠偏依据：不要反复调用 cdp_screenshot.mjs 触发 Chrome 136+ 的 Allow remote debugging 授权弹窗）
+- **[global | general]** 流转 BBS 任务状态优先使用或回退使用全局 sg bbs demand transition CLI，禁止因浏览器 Profile session_expired 跳过状态更新（纠偏依据：立即可回退使用已登录的 sg bbs demand transition <id> --to <状态> --yes 完成状态流转并读回核验）
