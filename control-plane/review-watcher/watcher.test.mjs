@@ -1968,3 +1968,258 @@ test("parseCodeupNotification normalizes hyphenated app names like 批发-微前
   assert.equal(greyRes?.intent, "mr_deployed");
   assert.equal(greyRes?.codeup?.repo, "");
 });
+
+test("cmdRegister resets stale release_tracking and replaces old mr_refs on reopened task new iteration", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "rw-reopen-"));
+  try {
+    const statePath = join(dir, "state.json");
+    const configPath = join(dir, "config.json");
+    await writeFile(configPath, JSON.stringify({}), "utf-8");
+    const init = defaultState();
+    init.watched_tasks["BBS-58805"] = {
+      task_id: "BBS-58805",
+      mr_refs: [
+        { repo: "pf-backend", id: "3069" },
+        { repo: "senguo-pf-easy-mobile", id: "1702" },
+      ],
+      reviewer_name: "郁晓骏",
+      auto_fix_round: 2,
+      status: "deployed",
+    };
+    init.release_tracking["BBS-58805"] = {
+      task_id: "BBS-58805",
+      required_repos: ["pf-backend", "senguo-pf-easy-mobile"],
+      merged_repos: {},
+      deployed_repos: { "pf-backend": "2026-12-24T09:48:36.539Z" },
+      status: "partially_deployed",
+    };
+    await saveStateAtomic(init, statePath);
+
+    const res = await cmdRegister({
+      task: "BBS-58805",
+      mr: "pf-backend:3243,senguo-pf-easy-mobile:1798",
+      reviewer: "郁晓骏",
+      round: null,
+      statePath,
+      configPath,
+      antigravityConvId: "conv-58805",
+    });
+    assert.equal(res.ok, true);
+    assert.equal(res.reset_release_tracking, true);
+    assert.deepEqual(res.task.mr_refs, [
+      { repo: "pf-backend", id: "3243" },
+      { repo: "senguo-pf-easy-mobile", id: "1798" },
+    ]);
+    assert.equal(res.task.auto_fix_round, 0);
+    assert.equal(res.task.status, "waiting_review");
+
+    const after = await loadState(statePath);
+    assert.equal(after.release_tracking["BBS-58805"], undefined);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("parseTaskYaml skips invalidated artifacts from reopened rounds and extracts reopened_at", () => {
+  const yaml = `
+task_id: BBS-58805
+name: 开票页面需要显示供货商信息
+status: completed
+repositories:
+  - pf-backend
+  - senguo-pf-easy-mobile
+artifacts:
+  - id: old-mr
+    stage: S5
+    type: master_mr
+    value: https://codeup.aliyun.com/senguo/senguo-pf/pf-backend/change/3069
+    invalidated: true
+    invalidation_reason: task_reopened
+  - id: old-branch
+    stage: S1
+    type: branch
+    value: branch=lxl/old261217
+    invalidated: true
+  - id: new-branch
+    stage: S1
+    type: branch
+    value: branch=lxl/new261230
+  - id: new-mr
+    stage: S5
+    type: master_mr
+    value: https://codeup.aliyun.com/senguo/senguo-pf/pf-backend/change/3243
+reopened_at: 2026-12-30T03:52:10.679Z
+`;
+  const parsed = parseTaskYaml(yaml, "BBS-58805");
+  assert.equal(parsed.reopened_at, "2026-12-30T03:52:10.679Z");
+  assert.equal(parsed.branch, "branch=lxl/new261230");
+  assert.deepEqual(parsed.mr_refs, [{ repo: "pf-backend", id: "3243" }]);
+});
+
+test("cmdRegister preserves sibling repo MR on mid-round single-repo replacement and clears pending_queue on new iteration", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "rw-midround-"));
+  try {
+    const statePath = join(dir, "state.json");
+    const configPath = join(dir, "config.json");
+    await writeFile(configPath, JSON.stringify({}), "utf-8");
+    const init = defaultState();
+    init.watched_tasks["BBS-58805"] = {
+      task_id: "BBS-58805",
+      mr_refs: [
+        { repo: "pf-backend", id: "3069" },
+        { repo: "senguo-pf-easy-mobile", id: "1702" },
+      ],
+      reviewer_name: "郁晓骏",
+      last_message_id: "old-msg-1",
+      auto_fix_round: 1,
+      status: "waiting_review",
+    };
+    init.pending_queue = [{ task_id: "BBS-58805", intent: "post_deploy_verify" }, { task_id: "BBS-99999", intent: "review_feedback" }];
+    await saveStateAtomic(init, statePath);
+
+    // Mid-round single-repo MR replacement: keep sibling easy-mobile:1702 & auto_fix_round=1
+    const r1 = await cmdRegister({
+      task: "BBS-58805",
+      mr: "pf-backend:3100",
+      reviewer: "郁晓骏",
+      round: null,
+      statePath,
+      configPath,
+    });
+    assert.equal(r1.reset_release_tracking, false);
+    assert.deepEqual(r1.task.mr_refs, [
+      { repo: "senguo-pf-easy-mobile", id: "1702" },
+      { repo: "pf-backend", id: "3100" },
+    ]);
+    assert.equal(r1.task.auto_fix_round, 1);
+
+    // Mid-round single-repo replacement while release_tracking is partially_merged must preserve release_tracking & sibling repo
+    const mid = await loadState(statePath);
+    mid.release_tracking["BBS-58805"] = {
+      task_id: "BBS-58805",
+      required_repos: ["pf-backend", "senguo-pf-easy-mobile"],
+      merged_repos: { "pf-backend": "2026-12-30T08:00:00Z" },
+      deployed_apps: {},
+      deployed_repos: {},
+      status: "partially_merged",
+    };
+    await saveStateAtomic(mid, statePath);
+    const r1b = await cmdRegister({
+      task: "BBS-58805",
+      mr: "senguo-pf-easy-mobile:1750",
+      reviewer: "郁晓骏",
+      round: null,
+      statePath,
+      configPath,
+    });
+    assert.equal(r1b.reset_release_tracking, false);
+    assert.deepEqual(r1b.task.mr_refs, [
+      { repo: "pf-backend", id: "3100" },
+      { repo: "senguo-pf-easy-mobile", id: "1750" },
+    ]);
+    const midAfter = await loadState(statePath);
+    assert.equal(midAfter.release_tracking["BBS-58805"]?.status, "partially_merged");
+
+    // Full new iteration covering all repos: clears pending_queue & resets last_message_id
+    const r2 = await cmdRegister({
+      task: "BBS-58805",
+      mr: "pf-backend:3243,senguo-pf-easy-mobile:1798",
+      reviewer: "郁晓骏",
+      round: null,
+      statePath,
+      configPath,
+    });
+    assert.equal(r2.reset_release_tracking, true);
+    assert.equal(r2.task.last_message_id, "");
+    assert.equal(r2.task.auto_fix_round, 0);
+    const after = await loadState(statePath);
+    assert.deepEqual(after.pending_queue.map((q) => q.task_id), ["BBS-99999"]);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("handleCodeupEvent mr_deployed resets stale watched_tasks mr_refs after reopen without prior cmdRegister", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "rw-reopen-deploy-"));
+  try {
+    const statePath = join(dir, "state.json");
+    const init = defaultState();
+    init.watched_tasks["BBS-58805"] = {
+      task_id: "BBS-58805",
+      mr_refs: [
+        { repo: "pf-backend", id: "3069" },
+        { repo: "senguo-pf-easy-mobile", id: "1702" },
+      ],
+      reviewer_name: "郁晓骏",
+      auto_fix_round: 2,
+      last_message_id: "old-msg-round1",
+      status: "deployed",
+      updated_at: "2026-12-24T09:48:36.539Z",
+    };
+    init.release_tracking["BBS-58805"] = {
+      task_id: "BBS-58805",
+      required_repos: ["pf-backend", "senguo-pf-easy-mobile"],
+      merged_repos: { "pf-backend": "2026-12-24T09:00:00Z" },
+      deployed_apps: {},
+      deployed_repos: { "pf-backend": "2026-12-24T09:48:36.539Z" },
+      status: "partially_deployed",
+      updated_at: "2026-12-24T09:48:36.539Z",
+    };
+    await saveStateAtomic(init, statePath);
+
+    const taskIndex = {
+      byBbsNum: new Map([
+        [
+          "58805",
+          {
+            task_id: "BBS-58805",
+            bbs_num: "58805",
+            reopened_at: "2026-12-30T03:52:10.679Z",
+            mr_refs: [{ repo: "pf-backend", id: "3243" }],
+            workspace_dir: dir,
+          },
+        ],
+      ]),
+    };
+
+    const cfg = {
+      ...BASE_CONFIG,
+      self: { name: "刘学林" },
+      codeup: {
+        app_repo_map: { "批发-后端": "pf-backend" },
+        manual_release_repos: [],
+      },
+      post_deploy: { enabled: false },
+    };
+
+    await handleCodeupEvent({
+      msg: {
+        message_id: "msg-deploy-r2",
+        sender_open_id: "codeup-bot",
+        conversation_id: "cid-codeup",
+        chat_type: "group",
+      },
+      verdict: {
+        intent: "mr_deployed",
+        codeup: {
+          repo: "pf-backend",
+          app_name: "批发-后端",
+          items: [{ bbs_num: "58805", task_id: "BBS-58805", declared_ends: ["批发后端"] }],
+        },
+      },
+      config: cfg,
+      statePath,
+      taskIndex,
+    });
+
+    const after = await loadState(statePath);
+    assert.equal(after.release_tracking["BBS-58805"].status, "deployed");
+    assert.deepEqual(after.release_tracking["BBS-58805"].required_repos, ["pf-backend"]);
+    assert.deepEqual(after.watched_tasks["BBS-58805"].mr_refs, [{ repo: "pf-backend", id: "3243" }]);
+    assert.equal(after.watched_tasks["BBS-58805"].auto_fix_round, 0);
+    assert.equal(after.watched_tasks["BBS-58805"].last_message_id, "");
+    assert.equal(after.watched_tasks["BBS-58805"].status, "deployed");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});

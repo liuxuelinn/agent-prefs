@@ -401,14 +401,16 @@ export async function executeDispatchItem(item, { config, statePath, taskIndex }
         curSchema.updated_at = ts;
       }
       if (dispatchedConvId && state.watched_tasks[taskId]) {
+        resetWatchedIfStaleAfterReopen(state.watched_tasks[taskId], entry);
         state.watched_tasks[taskId].antigravity_conversation_id = dispatchedConvId;
         state.watched_tasks[taskId].updated_at = ts;
       }
     } else {
       const latestMsgId = messages[messages.length - 1]?.message_id || "";
       const prevWatched = state.watched_tasks[taskId] || null;
+      const stalePrevWatched = isWatchedStaleForEntry(prevWatched, entry);
       const mergedMrRefs = [
-        ...(prevWatched?.mr_refs || []),
+        ...(stalePrevWatched ? [] : (prevWatched?.mr_refs || [])),
         ...(entry?.mr_refs || []),
         ...(extraMrRef ? [extraMrRef] : []),
       ].filter((r, idx, arr) => r?.id && arr.findIndex((x) => x.repo === r.repo && x.id === r.id) === idx);
@@ -825,6 +827,21 @@ export async function checkPrMergedInCodeup(repo, mrId, config, workspaceOverrid
   }
 }
 
+function isWatchedStaleForEntry(watched, entry) {
+  return (
+    Boolean(entry?.reopened_at && watched?.updated_at) &&
+    Date.parse(entry.reopened_at) > Date.parse(watched.updated_at)
+  );
+}
+
+function resetWatchedIfStaleAfterReopen(watched, entry) {
+  if (!watched || !isWatchedStaleForEntry(watched, entry)) return false;
+  watched.mr_refs = [...(entry?.mr_refs || [])];
+  watched.auto_fix_round = 0;
+  watched.last_message_id = "";
+  return true;
+}
+
 export async function handleCodeupEvent({ msg, verdict, config, statePath, taskIndex }) {
   const intent = verdict.intent;
   const ts = nowIso();
@@ -871,7 +888,8 @@ export async function handleCodeupEvent({ msg, verdict, config, statePath, taskI
       const isOurs = Boolean(entry || (author && author === config.self.name) || convMatch?.conversation?.id);
       if (!isOurs) continue;
 
-      const watchedRefs = preState.watched_tasks?.[taskId]?.mr_refs || [];
+      const prevWatched = preState.watched_tasks?.[taskId];
+      const watchedRefs = isWatchedStaleForEntry(prevWatched, entry) ? [] : (prevWatched?.mr_refs || []);
       const uniqueRefs = [...(entry?.mr_refs || []), ...watchedRefs].filter(
         (r, i, arr) => r.repo && r.id && arr.findIndex((x) => x.repo === r.repo && x.id === r.id) === i
       );
@@ -886,11 +904,14 @@ export async function handleCodeupEvent({ msg, verdict, config, statePath, taskI
       const snapshot = await withStateLock(statePath, async () => {
         const s = await loadState(statePath);
         const prevRec = s.release_tracking[taskId];
-        const isNewCycleAfterComplete = prevRec?.status === "completed";
-        const seedPrev = !prevRec ? entryRepos : (prevRec?.required_repos || []);
+        const isReopenedAfterPrev =
+          Boolean(entry?.reopened_at && prevRec?.updated_at) &&
+          Date.parse(entry.reopened_at) > Date.parse(prevRec.updated_at);
+        const isNewCycleAfterComplete = prevRec?.status === "completed" || isReopenedAfterPrev;
+        const seedPrev = (!prevRec || isNewCycleAfterComplete) ? entryRepos : (prevRec?.required_repos || []);
         const mergedReq = mergeRequiredRepos({
           prevRequired: seedPrev,
-          prevStatus: prevRec?.status || "",
+          prevStatus: isNewCycleAfterComplete ? "completed" : (prevRec?.status || ""),
           nextRequired: requiredRepos,
         });
         const rec = (!prevRec || isNewCycleAfterComplete)
@@ -954,6 +975,7 @@ export async function handleCodeupEvent({ msg, verdict, config, statePath, taskI
           rec.updated_at = nowIso();
         }
         if (allMerged && s.watched_tasks[taskId]) {
+          resetWatchedIfStaleAfterReopen(s.watched_tasks[taskId], entry);
           s.watched_tasks[taskId].status = "merged";
           s.watched_tasks[taskId].updated_at = nowIso();
         }
@@ -1056,7 +1078,8 @@ export async function handleCodeupEvent({ msg, verdict, config, statePath, taskI
       });
       if (!entry && !hasTracking && !convMatch?.conversation?.id) continue;
 
-      const watchedRefs = preState.watched_tasks?.[taskId]?.mr_refs || [];
+      const prevWatched = preState.watched_tasks?.[taskId];
+      const watchedRefs = isWatchedStaleForEntry(prevWatched, entry) ? [] : (prevWatched?.mr_refs || []);
       const entryRepos = [
         ...new Set([...(entry?.mr_refs || []), ...watchedRefs].map((r) => r.repo).filter(Boolean)),
       ];
@@ -1070,11 +1093,14 @@ export async function handleCodeupEvent({ msg, verdict, config, statePath, taskI
       const updatedRec = await withStateLock(statePath, async () => {
         const s = await loadState(statePath);
         const prevRec = s.release_tracking[taskId];
-        const isNewCycleAfterComplete = prevRec?.status === "completed";
-        const seedPrev = !prevRec ? entryRepos : (prevRec?.required_repos || []);
+        const isReopenedAfterPrev =
+          Boolean(entry?.reopened_at && prevRec?.updated_at) &&
+          Date.parse(entry.reopened_at) > Date.parse(prevRec.updated_at);
+        const isNewCycleAfterComplete = prevRec?.status === "completed" || isReopenedAfterPrev;
+        const seedPrev = (!prevRec || isNewCycleAfterComplete) ? entryRepos : (prevRec?.required_repos || []);
         const mergedReq = mergeRequiredRepos({
           prevRequired: seedPrev,
-          prevStatus: prevRec?.status || "",
+          prevStatus: isNewCycleAfterComplete ? "completed" : (prevRec?.status || ""),
           nextRequired: requiredRepos,
         });
         const rec = (!prevRec || isNewCycleAfterComplete)
@@ -1141,6 +1167,7 @@ export async function handleCodeupEvent({ msg, verdict, config, statePath, taskI
           rec.updated_at = nowIso();
         }
         if (allDeployed && s.watched_tasks[taskId]) {
+          resetWatchedIfStaleAfterReopen(s.watched_tasks[taskId], entry);
           s.watched_tasks[taskId].status = "deployed";
           s.watched_tasks[taskId].updated_at = nowIso();
         }

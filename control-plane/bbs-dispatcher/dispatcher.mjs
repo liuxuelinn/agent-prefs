@@ -699,12 +699,20 @@ export function extractTaskRepoTargets(eventsText, knownRepoNames) {
     return byRepo.get(repo);
   };
 
+  let reopenedAt = null;
+
   for (const line of String(eventsText || "").split(/\r?\n/)) {
     if (!line.trim()) continue;
     let ev;
     try {
       ev = JSON.parse(line);
     } catch {
+      continue;
+    }
+    if (ev?.type === "task.reopened") {
+      byRepo.clear();
+      fallbackBranches.clear();
+      reopenedAt = String(ev?.occurred_at || ev?.timestamp || "").trim() || null;
       continue;
     }
     if (ev?.type !== "artifact.recorded") continue;
@@ -765,6 +773,7 @@ export function extractTaskRepoTargets(eventsText, knownRepoNames) {
       mrIds: [...e.mrIds],
     })),
     fallbackBranches: [...fallbackBranches],
+    reopenedAt,
   };
 }
 
@@ -780,8 +789,9 @@ async function runGit(repoPath, gitArgs, timeoutMs = 15000) {
   }
 }
 
-async function checkRepoMergedToMaster(repoPath, { taskId, branches, mrIds, masterRef }) {
+async function checkRepoMergedToMaster(repoPath, { taskId, branches, mrIds, masterRef, since = null }) {
   // 1. Direct ancestor check for each known branch (covers regular merge & fast-forward)
+  // Once origin/<branch> exists, trust it and do not fall back to a potentially stale local branch.
   for (const branch of branches || []) {
     for (const ref of [`origin/${branch}`, branch]) {
       const rev = await runGit(repoPath, ["rev-parse", "--verify", "--quiet", ref]);
@@ -790,6 +800,7 @@ async function checkRepoMergedToMaster(repoPath, { taskId, branches, mrIds, mast
         if (anc.ok) {
           return { merged: true, evidence: `ancestor:${ref}` };
         }
+        break;
       }
     }
   }
@@ -802,13 +813,17 @@ async function checkRepoMergedToMaster(repoPath, { taskId, branches, mrIds, mast
     }
   }
   for (const branch of branches || []) {
-    const log = await runGit(repoPath, ["log", masterRef, "-n", "1", "--oneline", `--grep=from ${branch}`, "--fixed-strings"]);
+    const logArgs = ["log", masterRef, "-n", "1", "--oneline", `--grep=from ${branch}`, "--fixed-strings"];
+    if (since) logArgs.push(`--since=${since}`);
+    const log = await runGit(repoPath, logArgs);
     if (log.ok && log.stdout) {
       return { merged: true, evidence: `branch_merge:${log.stdout.slice(0, 80)}` };
     }
   }
   if (taskId) {
-    const log = await runGit(repoPath, ["log", masterRef, "-n", "1", "--oneline", `--grep=#${taskId}#`, "--fixed-strings"]);
+    const logArgs = ["log", masterRef, "-n", "1", "--oneline", `--grep=#${taskId}#`, "--fixed-strings"];
+    if (since) logArgs.push(`--since=${since}`);
+    const log = await runGit(repoPath, logArgs);
     if (log.ok && log.stdout) {
       return { merged: true, evidence: `task_commit:${log.stdout.slice(0, 80)}` };
     }
@@ -874,7 +889,7 @@ export async function verifyTasksMasterMerge(workspaceDir, harnessTasks, config,
     }
 
     if (parsed.repos.length > 0) {
-      parsedTasks.push({ id, repos: parsed.repos, repoMap: taskRepoMap });
+      parsedTasks.push({ id, repos: parsed.repos, repoMap: taskRepoMap, reopenedAt: parsed.reopenedAt });
       for (const r of parsed.repos) {
         const rp = taskRepoMap.get(r.repo) || primaryRepoMap.get(r.repo);
         if (rp) repoPathsToFetch.set(rp, r.repo);
@@ -909,6 +924,7 @@ export async function verifyTasksMasterMerge(workspaceDir, harnessTasks, config,
             branches: r.branches,
             mrIds: r.mrIds,
             masterRef,
+            since: t.reopenedAt || null,
           });
           return { repo: r.repo, ...res };
         })

@@ -558,3 +558,52 @@ test("computeSlotPlan does not resurrect completed non-git Harness tasks via una
   assert.equal(plan.active_count, 1);
   assert.equal(plan.excluded_tasks.length, 0);
 });
+
+test("extractTaskRepoTargets ignores artifacts recorded before task.reopened and returns reopenedAt", () => {
+  const eventsText = [
+    JSON.stringify({
+      type: "artifact.recorded",
+      occurred_at: "2026-12-17T08:49:38.201Z",
+      payload: {
+        type: "branch",
+        value: "branch=lxl/old261217; worktrees=/tmp/pf-backend,/tmp/senguo-pf-easy-mobile",
+      },
+    }),
+    JSON.stringify({
+      type: "artifact.recorded",
+      occurred_at: "2026-12-17T09:56:20.347Z",
+      payload: {
+        type: "master_mr",
+        value: "https://codeup.aliyun.com/senguo/senguo-pf/pf-backend/change/3069",
+      },
+    }),
+    JSON.stringify({
+      type: "task.reopened",
+      occurred_at: "2026-12-30T03:52:10.679Z",
+      payload: { target_stage: "S1", reason: "用户要求重启任务" },
+    }),
+    JSON.stringify({
+      type: "artifact.recorded",
+      occurred_at: "2026-12-30T04:28:42.400Z",
+      payload: {
+        type: "branch",
+        value: "branch=lxl/new261230; worktrees=/tmp/pf-backend,/tmp/senguo-pf-easy-mobile",
+      },
+    }),
+    JSON.stringify({
+      type: "artifact.recorded",
+      occurred_at: "2026-12-30T05:18:21.602Z",
+      payload: {
+        type: "master_mr",
+        value: "https://codeup.aliyun.com/senguo/senguo-pf/pf-backend/change/3243",
+      },
+    }),
+  ].join("\n");
+
+  const parsed = extractTaskRepoTargets(eventsText, ["pf-backend", "senguo-pf-easy-mobile"]);
+  assert.equal(parsed.reopenedAt, "2026-12-30T03:52:10.679Z");
+  const backend = parsed.repos.find((r) => r.repo === "pf-backend");
+  assert.deepEqual(backend?.branches, ["lxl/new261230"]);
+  assert.deepEqual(backend?.mrIds, ["3243"]);
+  assert.deepEqual(parsed.fallbackBranches, ["lxl/new261230"]);
+});

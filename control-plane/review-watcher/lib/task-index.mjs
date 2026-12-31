@@ -81,6 +81,7 @@ export function parseTaskYaml(content, fallbackTaskId = "") {
     current_stage: "",
     document_dir: "",
     updated_at: "",
+    reopened_at: "",
     repositories: [],
     branch: "",
     mr_refs: [],
@@ -94,6 +95,12 @@ export function parseTaskYaml(content, fallbackTaskId = "") {
 
   const flushArtifact = () => {
     if (!currentArtifact) return;
+    if (unquoteYamlScalar(currentArtifact.invalidated).toLowerCase() === "true") {
+      currentArtifact = null;
+      lastArtKey = "";
+      lastArtIndent = 0;
+      return;
+    }
     const type = unquoteYamlScalar(currentArtifact.type);
     const val = unquoteYamlScalar(currentArtifact.value);
     const summary = unquoteYamlScalar(currentArtifact.summary);
@@ -142,6 +149,7 @@ export function parseTaskYaml(content, fallbackTaskId = "") {
       else if (key === "current_stage") result.current_stage = val;
       else if (key === "document_dir") result.document_dir = val;
       else if (key === "updated_at") result.updated_at = val;
+      else if (key === "reopened_at") result.reopened_at = val;
       continue;
     }
 

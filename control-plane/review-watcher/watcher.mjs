@@ -631,11 +631,51 @@ export async function cmdRegister(args) {
   return withStateLock(args.statePath, async () => {
     const state = await loadState(args.statePath);
     const prev = state.watched_tasks[taskId] || {};
-    const mergedMr = [...(prev.mr_refs || []), ...mrRefs].filter(
-      (r, idx, arr) => r.id && arr.findIndex((x) => x.repo === r.repo && x.id === r.id) === idx
+    const prevRefs = prev.mr_refs || [];
+    const prevRel = state.release_tracking[taskId];
+    const hasNewMrForExistingRepo = mrRefs.some(
+      (r) => r.repo && r.id && prevRefs.some((p) => p.repo === r.repo && p.id !== r.id)
     );
+    const hasBrandNewMr = mrRefs.some(
+      (r) => r.id && !prevRefs.some((p) => p.repo === r.repo && p.id === r.id)
+    );
+    const prevRepos = new Set(prevRefs.map((p) => p.repo).filter(Boolean));
+    const incomingRepos = new Set(mrRefs.map((r) => r.repo).filter(Boolean));
+    const coversAllPrevRepos =
+      prevRepos.size > 0 && [...prevRepos].every((repo) => incomingRepos.has(repo));
+    const prevRelPostRelease = Boolean(
+      prevRel &&
+        ["partially_deployed", "deployed", "completed", "post_deploy_verifying"].includes(
+          prevRel.status
+        )
+    );
+    const isNewIteration =
+      mrRefs.length > 0 &&
+      ((prevRefs.length > 0 &&
+        (["merged", "deployed", "passed"].includes(prev.status) || prevRel?.status === "merged") &&
+        hasBrandNewMr) ||
+        (prevRelPostRelease && hasBrandNewMr) ||
+        (hasNewMrForExistingRepo && coversAllPrevRepos));
+
+    let mergedMr;
+    if (isNewIteration) {
+      mergedMr = mrRefs.filter(
+        (r, idx, arr) => r.id && arr.findIndex((x) => x.repo === r.repo && x.id === r.id) === idx
+      );
+    } else if (hasNewMrForExistingRepo) {
+      // Same-round single-repo MR replacement: replace only matching repo(s), preserve sibling repos
+      const keptPrev = prevRefs.filter((p) => !p.repo || !incomingRepos.has(p.repo));
+      mergedMr = [...keptPrev, ...mrRefs].filter(
+        (r, idx, arr) => r.id && arr.findIndex((x) => x.repo === r.repo && x.id === r.id) === idx
+      );
+    } else {
+      mergedMr = [...prevRefs, ...mrRefs].filter(
+        (r, idx, arr) => r.id && arr.findIndex((x) => x.repo === r.repo && x.id === r.id) === idx
+      );
+    }
+
     const ts = nowIso();
-    const lastMsgId = args.lastMsgId || prev.last_message_id || "";
+    const lastMsgId = args.lastMsgId || (isNewIteration ? "" : (prev.last_message_id || ""));
     if (lastMsgId) {
       state.processed_message_ids[lastMsgId] = ts;
     }
@@ -652,17 +692,21 @@ export async function cmdRegister(args) {
       dingtalk_conversation_id: convId,
       chat_type: args.chatType || prev.chat_type || "direct",
       last_message_id: lastMsgId,
-      auto_fix_round: args.round !== null ? Number(args.round) : Number(prev.auto_fix_round || 0),
+      auto_fix_round: args.round !== null ? Number(args.round) : (isNewIteration ? 0 : Number(prev.auto_fix_round || 0)),
       antigravity_conversation_id: agConvId,
       registered_conv_at: callerAgConvId ? ts : (prev.registered_conv_at || ""),
       status: "waiting_review",
       updated_at: ts,
     };
-    if (agConvId && state.release_tracking[taskId]) {
+    if (isNewIteration) {
+      delete state.release_tracking[taskId];
+      delete state.active_triggers[taskId];
+      state.pending_queue = (state.pending_queue || []).filter((q) => q.task_id !== taskId);
+    } else if (agConvId && state.release_tracking[taskId]) {
       state.release_tracking[taskId].antigravity_conversation_id = agConvId;
     }
     await saveStateAtomic(state, args.statePath);
-    return { ok: true, task: state.watched_tasks[taskId] };
+    return { ok: true, task: state.watched_tasks[taskId], reset_release_tracking: isNewIteration };
   });
 }
 
