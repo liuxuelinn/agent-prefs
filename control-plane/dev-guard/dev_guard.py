@@ -1091,10 +1091,12 @@ def _cmd_start_frontend_locked(args: argparse.Namespace) -> int:
             and "rsbuild-runner" not in full_args
             and "rsbuild-node" not in full_args
         )
+        want_cra_fallback = os.environ.get("DEV_GUARD_USE_CRA", "").strip().lower() in ("1", "true", "yes")
+        engine_mismatch = want_cra_fallback and ("rsbuild-runner" in full_args or "rsbuild-node" in full_args)
         _, cur_log_path = build_frontend_log_path(target, cur_port)
         has_compile_err, _ = check_log_compile_errors(cur_log_path)
         code = _http_probe(cur_port, health_path) if cur_port else 0
-        if code in (200, 301, 302, 304) and not is_raw_unmanaged_cra and not has_compile_err and not explicit_port_mismatch:
+        if code in (200, 301, 302, 304) and not is_raw_unmanaged_cra and not engine_mismatch and not has_compile_err and not explicit_port_mismatch:
             if eff_lease_mode == "human_acceptance":
                 record_frontend_human_lease(target, getattr(args, "lease_minutes", 120))
             elif raw_lease_arg == "auto_test" and args.force:
