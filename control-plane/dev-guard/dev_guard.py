@@ -35,7 +35,7 @@ from dev_guard_state import (  # noqa: E402
     has_any_registered_pf_backends, has_direct_frontend_human_lease, infer_task_id, is_human_acceptance_protected,
     is_protected_process, is_tcp_port_listening_fast, is_unsafe_broad_kill_dir, kill_pids,
     kill_process_group_and_subtree, load_proxy_backups, parse_cwds_and_ports, parse_etime_seconds,
-    parse_system_memory_summary, parse_top_mem_map, prepare_cra_low_mem_override, purge_dead_pf_backends_registry,
+    parse_system_memory_summary, parse_top_mem_map, prepare_cra_low_mem_override, prepare_pf_easy_rsbuild_cmd, purge_dead_pf_backends_registry,
     read_effective_qiankun_url, reconcile_orphaned_proxy_backups, record_frontend_human_lease,
     release_frontend_human_lease, render_status_output, reserved_human_frontend_ports, resolve_node_bin, resolve_paired_manage_service,
     restore_proxy_backups_under, restore_proxy_state_snapshot, rollback_manage_qiankun_binding,
@@ -1085,7 +1085,12 @@ def _cmd_start_frontend_locked(args: argparse.Namespace) -> int:
             args.port and cur_port and args.port != cur_port and (args.force_port or not is_tcp_port_in_use(args.port))
         )
         full_args = svc.get("full_args") or svc.get("args") or ""
-        is_raw_unmanaged_cra = framework == "cra-rewired" and "dev_guard_cra_override_" not in full_args
+        is_raw_unmanaged_cra = (
+            framework == "cra-rewired"
+            and "dev_guard_cra_override_" not in full_args
+            and "rsbuild-runner" not in full_args
+            and "rsbuild-node" not in full_args
+        )
         _, cur_log_path = build_frontend_log_path(target, cur_port)
         has_compile_err, _ = check_log_compile_errors(cur_log_path)
         code = _http_probe(cur_port, health_path) if cur_port else 0
@@ -1237,7 +1242,16 @@ def _cmd_start_frontend_locked(args: argparse.Namespace) -> int:
         env["PORT"] = str(port)
 
     repo_kind_for_node = detect_repo_proxy_kind(target)
-    if repo_kind_for_node == "senguo-pf-micro-front" and resolve_node_bin("v14.21.3"):
+    use_cra_fallback = os.environ.get("DEV_GUARD_USE_CRA", "").strip().lower() in ("1", "true", "yes")
+    rsbuild_launch = (
+        prepare_pf_easy_rsbuild_cmd(target, port, desired_backend_target)
+        if (repo_kind_for_node == "senguo-pf-easy-mobile" and framework == "cra-rewired" and not use_cra_fallback)
+        else None
+    )
+    if rsbuild_launch is not None:
+        default_node = "v24.14.0"
+        framework = "rsbuild-hybrid"
+    elif repo_kind_for_node == "senguo-pf-micro-front" and resolve_node_bin("v14.21.3"):
         default_node = "v14.21.3"
     elif framework in ("cra-rewired", "vue-cli"):
         default_node = "v16.20.2"
@@ -1253,7 +1267,10 @@ def _cmd_start_frontend_locked(args: argparse.Namespace) -> int:
     stdin_fd: int | None = None
     stdin_target: Any = subprocess.DEVNULL
 
-    if framework == "cra-rewired":
+    if rsbuild_launch is not None:
+        cmd, rsbuild_env = rsbuild_launch
+        env.update(rsbuild_env)
+    elif framework == "cra-rewired":
         cmd, stdin_fd = prepare_cra_low_mem_override(target, port, safe_tag, args.max_mem_mb)
         stdin_target = stdin_fd
         env["CI"] = "true"
