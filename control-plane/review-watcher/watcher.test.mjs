@@ -601,7 +601,9 @@ test("buildTriggerPrompt omits schedule hint and includes watcher register comma
     config: BASE_CONFIG,
   });
   assert.ok(prompt.includes("watcher.mjs register"));
+  assert.ok(prompt.includes('--mr "pf-backend:3019"'));
   assert.ok(prompt.includes("1/3"));
+  assert.ok(prompt.includes("后续由 Watcher 自动唤醒"));
   assert.ok(!prompt.includes("5 分钟"));
   assert.ok(!prompt.includes("schedule"));
 });

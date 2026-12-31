@@ -933,13 +933,30 @@ export function buildTriggerPrompt({
       } --limit 10 --download-resources\` 拉取资源（如需看图请派发子代理分析，勿直接污染主上下文）。`
     : "";
 
+  const mrTokens = [];
+  const seenMrTok = new Set();
+  const pushMrTok = (tok) => {
+    if (tok && !seenMrTok.has(tok)) {
+      seenMrTok.add(tok);
+      mrTokens.push(tok);
+    }
+  };
+  for (const ref of [...(entry?.mr_refs || []), ...(watched?.mr_refs || [])]) {
+    if (ref?.id) pushMrTok(ref.repo ? `${ref.repo}:${ref.id}` : String(ref.id));
+  }
+  for (const u of entry?.mr_urls || []) {
+    const m = String(u).match(/\/([^/]+)\/change\/(\d+)/);
+    if (m) pushMrTok(`${m[1]}:${m[2]}`);
+  }
+  const mrArg = mrTokens.length > 0 ? ` --mr "${mrTokens.join(",")}"` : "";
+
   return [
     ...headerLines,
     "",
     "### 触发说明（收到代码审查意见）",
     `请直接复用上方已绑定的任务双锚点、审查人上下文、水位线与 \`auto_fix_round\`，跳过重复搜索，立即按 \`review-feedback-fix\` 流程处理：`,
     `- ${modeHint}${mediaHint}`,
-    `- 推送并回复审查人后，请调用 \`node /Users/edy/.config/review-watcher/watcher.mjs register --task ${taskId} --reviewer "${reviewerName || ""}" --reviewer-open-id "${reviewerOpenId || ""}" --conv-id "${conversationId || ""}" --chat-type "${chatType || "unknown"}" --last-msg-id "${latestMsgId}" --round <新轮次>\` 登记水位线，后续由 Watcher 自动唤醒。`,
+    `- 推送并回复审查人后，请调用 \`node /Users/edy/.config/review-watcher/watcher.mjs register --task ${taskId}${mrArg} --reviewer "${reviewerName || ""}" --reviewer-open-id "${reviewerOpenId || ""}" --conv-id "${conversationId || ""}" --chat-type "${chatType || "unknown"}" --last-msg-id "${latestMsgId}" --round <新轮次>\` 登记水位线，后续由 Watcher 自动唤醒。`,
     "",
     "### 收到的钉钉消息",
     msgBlocks,
