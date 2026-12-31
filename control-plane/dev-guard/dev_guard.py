@@ -1295,10 +1295,12 @@ def _cmd_start_frontend_locked(args: argparse.Namespace) -> int:
         if stdin_fd is not None:
             os.close(stdin_fd)
 
-    # Step 7: wait for HTTP ready + 3s post-compile stability check (give cold CRA5 worktree cache extra headroom)
+    # Step 7: wait for HTTP ready + post-compile stability check (give cold CRA5 worktree cache extra headroom)
+    cache_dir = Path(target) / "node_modules" / ".cache" / safe_tag
+    has_warm_pack = cache_dir.is_dir() and any(cache_dir.glob("*.pack"))
     eff_timeout = (
         max(args.timeout, 210)
-        if (framework == "cra-rewired" and args.timeout == 150 and not (Path(target) / "node_modules" / ".cache" / safe_tag).is_dir())
+        if (framework == "cra-rewired" and args.timeout == 150 and not has_warm_pack)
         else args.timeout
     )
     deadline = time.time() + eff_timeout
@@ -1323,7 +1325,13 @@ def _cmd_start_frontend_locked(args: argparse.Namespace) -> int:
     stable_code = 0
     if ready_code:
         time.sleep(3)
-        stable_code = _http_probe(detected_port, health_path) if proc.poll() is None else 0
+        stable_deadline = time.time() + 25
+        while time.time() < stable_deadline and proc.poll() is None:
+            probe = _http_probe(detected_port, health_path, timeout=6.0)
+            if probe in (200, 301, 302, 304):
+                stable_code = probe
+                break
+            time.sleep(1.5)
 
     ok = stable_code in (200, 301, 302, 304)
     compile_err_excerpt = ""
