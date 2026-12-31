@@ -939,7 +939,7 @@ export function buildTriggerPrompt({
     "### 触发说明（收到代码审查意见）",
     `请直接复用上方已绑定的任务双锚点、审查人上下文、水位线与 \`auto_fix_round\`，跳过重复搜索，立即按 \`review-feedback-fix\` 流程处理：`,
     `- ${modeHint}${mediaHint}`,
-    `- 推送并回复审查人后，请调用 \`node /Users/edy/.config/review-watcher/watcher.mjs register --task ${taskId} --reviewer "${reviewerName || ""}" --reviewer-open-id "${reviewerOpenId || ""}" --conv-id "${conversationId || ""}" --chat-type "${chatType || "unknown"}" --last-msg-id "${latestMsgId}" --round <新轮次>\` 登记水位线（**不再创建单任务 \`schedule\` 5 分钟定时轮询**）。`,
+    `- 推送并回复审查人后，请调用 \`node /Users/edy/.config/review-watcher/watcher.mjs register --task ${taskId} --reviewer "${reviewerName || ""}" --reviewer-open-id "${reviewerOpenId || ""}" --conv-id "${conversationId || ""}" --chat-type "${chatType || "unknown"}" --last-msg-id "${latestMsgId}" --round <新轮次>\` 登记水位线，后续由 Watcher 自动唤醒。`,
     "",
     "### 收到的钉钉消息",
     msgBlocks,

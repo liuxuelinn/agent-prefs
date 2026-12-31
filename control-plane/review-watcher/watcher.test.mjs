@@ -49,6 +49,12 @@ import {
   createStreamHealthGuard,
 } from "./watcher.mjs";
 
+// Isolate tests from live Antigravity Language Server so mock Codeup/dispatch events never mutate real conversations.
+delete process.env.ANTIGRAVITY_LS_ADDRESS;
+delete process.env.ANTIGRAVITY_CSRF_TOKEN;
+delete process.env.ANTIGRAVITY_CONVERSATION_ID;
+delete process.env.ANTIGRAVITY_PROJECT_ID;
+
 const BASE_CONFIG = {
   self: {
     open_dingtalk_id: "self_open_id",
@@ -596,7 +602,8 @@ test("buildTriggerPrompt omits schedule hint and includes watcher register comma
   });
   assert.ok(prompt.includes("watcher.mjs register"));
   assert.ok(prompt.includes("1/3"));
-  assert.ok(prompt.includes("不再创建单任务"));
+  assert.ok(!prompt.includes("5 分钟"));
+  assert.ok(!prompt.includes("schedule"));
 });
 
 test("buildSelfDmArgs includes --yes to avoid interactive hang", () => {
@@ -1254,6 +1261,9 @@ test("handleCodeupEvent processes mr_merged cleanly without ReferenceError and r
     const cfg = {
       ...BASE_CONFIG,
       project_id: "proj_test",
+      workspace_dir: dir,
+      workspace_dirs: [dir],
+      bbs_dispatcher_state_path: "",
       codeup: {
         enabled: true,
         sender_names: ["Codeup"],
@@ -1840,38 +1850,29 @@ test("cmdRegisterSchemaApproval and pollPendingSchemaApprovals dispatch wakeup o
   assert.equal(rejDispatched[0].reject_reason, "大表加字段需改为停服窗口执行");
 
   // Real executeDispatchItem path (without messages array) must NOT throw TypeError when ConversationService is unavailable -> queues cleanly
-  const prevAddr = process.env.ANTIGRAVITY_LS_ADDRESS;
-  const prevTok = process.env.ANTIGRAVITY_CSRF_TOKEN;
-  delete process.env.ANTIGRAVITY_LS_ADDRESS;
-  delete process.env.ANTIGRAVITY_CSRF_TOKEN;
-  try {
-    const q1 = await executeDispatchItem(
-      {
-        task_id: "BBS-58488",
-        intent: "schema_approval_passed",
-        instance_id: "INST-58488",
-        targets: [],
-        workspace_dir: "/tmp/pf_ws2",
-      },
-      { config: { bins: { dws: "dws" } }, statePath, taskIndex: { byBbsNum: new Map() } }
-    );
-    assert.equal(q1.status, "queued");
-    // Second call exercises existing.messages merge path without throwing
-    const q2 = await executeDispatchItem(
-      {
-        task_id: "BBS-58488",
-        intent: "schema_approval_passed",
-        instance_id: "INST-58488",
-        targets: [],
-        workspace_dir: "/tmp/pf_ws2",
-      },
-      { config: { bins: { dws: "dws" } }, statePath, taskIndex: { byBbsNum: new Map() } }
-    );
-    assert.equal(q2.status, "queued");
-  } finally {
-    if (prevAddr !== undefined) process.env.ANTIGRAVITY_LS_ADDRESS = prevAddr;
-    if (prevTok !== undefined) process.env.ANTIGRAVITY_CSRF_TOKEN = prevTok;
-  }
+  const q1 = await executeDispatchItem(
+    {
+      task_id: "BBS-58488",
+      intent: "schema_approval_passed",
+      instance_id: "INST-58488",
+      targets: [],
+      workspace_dir: "/tmp/pf_ws2",
+    },
+    { config: { bins: { dws: "dws" } }, statePath, taskIndex: { byBbsNum: new Map() } }
+  );
+  assert.equal(q1.status, "queued");
+  // Second call exercises existing.messages merge path without throwing
+  const q2 = await executeDispatchItem(
+    {
+      task_id: "BBS-58488",
+      intent: "schema_approval_passed",
+      instance_id: "INST-58488",
+      targets: [],
+      workspace_dir: "/tmp/pf_ws2",
+    },
+    { config: { bins: { dws: "dws" } }, statePath, taskIndex: { byBbsNum: new Map() } }
+  );
+  assert.equal(q2.status, "queued");
 
   // Indeterminate finished event (empty result + detail fails) stays pending rather than approving
   await cmdRegisterSchemaApproval({
@@ -2185,6 +2186,9 @@ test("handleCodeupEvent mr_deployed resets stale watched_tasks mr_refs after reo
     const cfg = {
       ...BASE_CONFIG,
       self: { name: "刘学林" },
+      workspace_dir: dir,
+      workspace_dirs: [dir],
+      bbs_dispatcher_state_path: "",
       codeup: {
         app_repo_map: { "批发-后端": "pf-backend" },
         manual_release_repos: [],
