@@ -18,6 +18,12 @@ import {
   maybeSendAuthAlert,
 } from "./dispatcher.mjs";
 
+// Isolate tests from live Antigravity Language Server so unit tests never mutate real conversations.
+delete process.env.ANTIGRAVITY_LS_ADDRESS;
+delete process.env.ANTIGRAVITY_CSRF_TOKEN;
+delete process.env.ANTIGRAVITY_CONVERSATION_ID;
+delete process.env.ANTIGRAVITY_PROJECT_ID;
+
 const BASE_CONFIG = {
   max_parallel: 10,
   slot_mode: "active_wip",
